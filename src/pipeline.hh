@@ -35,9 +35,12 @@ struct VFS {
 enum class IndexMode {
   Delete,
   Background,
+  Open,
   OnChange,
   Normal,
 };
+
+enum class IndexWorker { Background, Interactive, Cache };
 
 struct IndexStats {
   std::atomic<int64_t> last_idle, completed, enqueued, opened;
@@ -47,20 +50,28 @@ namespace pipeline {
 extern std::atomic<bool> g_quit;
 extern std::atomic<int64_t> loaded_ts;
 extern IndexStats stats;
-extern int64_t tick;
+extern std::atomic<int64_t> tick;
 
 void threadEnter();
 void threadLeave();
 void init();
 void launchStdin();
 void launchStdout();
-void indexer_Main(SemaManager *manager, VFS *vfs, Project *project, WorkingFiles *wfiles);
+void indexer_Main(SemaManager *manager, VFS *vfs, Project *project, WorkingFiles *wfiles, IndexWorker worker);
 void indexerSort(const std::unordered_map<std::string, int> &dir2prio);
 void mainLoop();
 void standalone(const std::string &root);
 
 void index(const std::string &path, const std::vector<const char *> &args, IndexMode mode, bool must_exist,
            RequestId id = {});
+void indexActive(const std::string &path);
+void requestHover(const std::string &path, uint64_t revision, uint64_t generation, Position pos);
+void scheduleScalarHover(const std::string &path);
+void scheduleTypes(const std::string &path, bool fresh = false);
+void schedulePreview(const std::string &path);
+void startPreviewWorkers(Project *project, WorkingFiles *wfiles);
+void scheduleEdit(const std::string &path);
+void cancelEdit(const std::string &path);
 void removeCache(const std::string &path);
 std::optional<std::string> loadIndexedContent(const std::string &path);
 

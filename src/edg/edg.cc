@@ -12,6 +12,14 @@
 #include <stdlib.h>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "fe_common.h"
 #include "fe_wrapup.h"
@@ -20,6 +28,9 @@
 #include "scope_stk.h"
 #include "symbol_ref.h"
 #include "templates.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace ccls::edg {
 namespace E = ::edg;
@@ -83,7 +94,39 @@ struct MemStream {
   FILE *file = nullptr;
   char *buf = nullptr;
   size_t size = 0;
+#ifdef _WIN32
+  FILE *reader = nullptr;
+#endif
 };
+
+#ifdef _WIN32
+// tmpfile() uses the drive root with the Microsoft CRT, which ordinary users
+// often cannot write. Use the user's temporary directory and delete on close.
+FILE *temporaryFile() {
+  wchar_t dir[MAX_PATH], name[MAX_PATH];
+  DWORD size = GetTempPathW(MAX_PATH, dir);
+  if (!size || size >= MAX_PATH || !GetTempFileNameW(dir, L"edg", 0, name))
+    return nullptr;
+  HANDLE handle = CreateFileW(name, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                              nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    DeleteFileW(name);
+    return nullptr;
+  }
+  int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_BINARY | _O_RDWR);
+  if (fd < 0) {
+    CloseHandle(handle);
+    return nullptr;
+  }
+  FILE *file = _fdopen(fd, "w+b");
+  if (!file)
+    _close(fd);
+  return file;
+}
+#endif
 
 struct Ctx {
   const Request *req;
@@ -92,7 +135,14 @@ struct Ctx {
   // during cleanup and then requests a new one.
   std::vector<std::unique_ptr<MemStream>> streams;
   std::unordered_map<std::string, const std::string *> remapped;
+#ifdef _WIN32
+  std::unordered_set<std::string> overlayNames;
+#endif
   std::unordered_map<E::a_source_file_ptr, int> file_ids;
+  // References and declaration extents repeatedly resolve positions on the same
+  // preprocessed line. Cache successful mappings within this translation unit.
+  struct SourceLine { E::a_seq_number sequence = 0; int file = -1; int line = 0; };
+  std::vector<SourceLine> sourceLines = std::vector<SourceLine>(4096);
 
   std::vector<Raw> raws;
   std::unordered_map<const void *, int> il2raw;
@@ -111,8 +161,7 @@ struct Ctx {
   E::an_il_to_str_output_control_block octl;
   E::a_source_file_ptr last_sf = nullptr;
   int last_file = -1;
-  // Per file: 0 unknown, 1 wanted, 2 not wanted.
-  std::vector<uint8_t> wanted;
+  std::vector<Request::FileScope> wanted;
 };
 thread_local Ctx *ctx;
 
@@ -140,6 +189,13 @@ Loc toLoc(E::a_seq_number seq, int column) {
   Loc loc;
   if (seq == 0 || column <= 0)
     return loc;
+  auto &cached = ctx->sourceLines[seq % ctx->sourceLines.size()];
+  if (cached.sequence == seq) {
+    loc.file = cached.file;
+    loc.line = cached.line;
+    loc.column = column;
+    return loc;
+  }
   E::a_const_char *file_name, *full_name;
   E::a_line_number line;
   E::a_boolean at_end;
@@ -152,6 +208,7 @@ Loc toLoc(E::a_seq_number seq, int column) {
   }
   loc.file = ctx->last_file;
   loc.line = (int)line;
+  cached = {seq, loc.file, loc.line};
   loc.column = column;
   return loc;
 }
@@ -503,7 +560,7 @@ int rawOfIL(const void *il, E::an_il_entry_kind iek) {
   return newRaw(il, iek);
 }
 
-int rawOf(E::a_symbol_ptr sym);
+int rawOf(E::a_symbol_ptr sym, bool local_symbols = true);
 int localEntity(E::a_symbol_ptr sym);
 
 // The raw entity of a type, looking through pointers, references, arrays,
@@ -559,7 +616,7 @@ int rawOfType(E::a_type_ptr t) {
 
 bool isLocalSCP(const E::a_source_correspondence &scp) { return scp.is_local_to_function; }
 
-int rawOf(E::a_symbol_ptr sym) {
+int rawOf(E::a_symbol_ptr sym, bool local_symbols) {
   if (!sym)
     return -1;
   sym = E::fundamental_symbol_of(sym);
@@ -625,6 +682,10 @@ int rawOf(E::a_symbol_ptr sym) {
   }
   if (il)
     return rawOfIL(il, iek);
+  // The remaining variables and parameters are function-local. They neither
+  // own indexed declarations nor identify types used by other entities.
+  if ((!ctx->req->all_linkages || !local_symbols) && (sym->kind == E::sk_variable || sym->kind == E::sk_parameter))
+    return -1;
   SymKey key{sym, (unsigned long)sym->decl_seq};
   auto it = ctx->sym2raw.find(key);
   if (it != ctx->sym2raw.end())
@@ -1160,14 +1221,14 @@ uint16_t toRole(E::a_symbol_reference_kind srk) {
   return role;
 }
 
-bool wantFile(int file) {
-  if (!ctx->req->want_file)
-    return true;
+Request::FileScope fileScope(int file) {
+  if (!ctx->req->file_scope)
+    return Request::FileScope::All;
   if ((size_t)file >= ctx->wanted.size())
     ctx->wanted.resize(file + 1);
-  if (!ctx->wanted[file])
-    ctx->wanted[file] = ctx->req->want_file(file, ctx->unit->files[file].path) ? 1 : 2;
-  return ctx->wanted[file] == 1;
+  if (ctx->wanted[file] == Request::FileScope::Unknown)
+    ctx->wanted[file] = ctx->req->file_scope(file);
+  return ctx->wanted[file];
 }
 
 void onReference(E::a_symbol_reference_kind srk, E::a_symbol_ptr sym, E::a_source_position *pos) {
@@ -1176,9 +1237,12 @@ void onReference(E::a_symbol_reference_kind srk, E::a_symbol_ptr sym, E::a_sourc
   if (srk & (SRK_ERROR | SRK_TEMPLATE_INSTANTIATION))
     return;
   Loc loc = spellingLoc(*pos);
-  if (!loc.valid() || !wantFile(loc.file))
+  if (!loc.valid())
     return;
-  int raw = rawOf(sym);
+  auto scope = fileScope(loc.file);
+  if (scope == Request::FileScope::Skip)
+    return;
+  int raw = rawOf(sym, scope == Request::FileScope::All);
   if (raw < 0)
     return;
   Occurrence occ;
@@ -1307,6 +1371,7 @@ void computeExtent(const PendingExtent &pe) {
     add(d->variant.declarator_range);
     break;
   }
+  DeclarationExtent extent;
   const E::a_source_range *init = nullptr;
   if (pe.iek == E::iek_variable)
     init = &((E::a_variable_ptr)pe.il)->initializer_range;
@@ -1316,8 +1381,8 @@ void computeExtent(const PendingExtent &pe) {
     add(*init);
     Loc ib = expansionLoc(init->start), ie = expansionLoc(init->end);
     if (ib.file == occ.loc.file && ie.file == occ.loc.file) {
-      occ.init_begin = ib;
-      occ.init_end = ie;
+      extent.init_begin = ib;
+      extent.init_end = ie;
     }
   }
   if (!b)
@@ -1331,8 +1396,12 @@ void computeExtent(const PendingExtent &pe) {
     e = &body_end;
   Loc lb = expansionLoc(*b), le = expansionLoc(*e);
   if (lb.file == occ.loc.file && le.file == occ.loc.file) {
-    occ.extent_begin = lb;
-    occ.extent_end = le;
+    extent.begin = lb;
+    extent.end = le;
+  }
+  if (extent.begin.valid() || extent.init_begin.valid()) {
+    occ.extent = (int)ctx->unit->declaration_extents.size();
+    ctx->unit->declaration_extents.push_back(extent);
   }
 }
 
@@ -1397,28 +1466,69 @@ void onSkippedRange(E::a_source_position *start, E::a_source_position *end) {
   if (!ctx || !ctx->req->index)
     return;
   Loc b = expansionLoc(*start), e = expansionLoc(*end);
-  if (b.valid() && e.valid() && b.file == e.file && wantFile(b.file))
+  if (b.valid() && e.valid() && b.file == e.file && fileScope(b.file) != Request::FileScope::Skip)
     ctx->unit->skipped.push_back({b, e});
+}
+
+std::string overlayKey(std::string_view name) {
+  std::string key(name);
+#ifdef _WIN32
+  for (char &c : key) {
+    if (c == '\\')
+      c = '/';
+    else if (c >= 'A' && c <= 'Z')
+      c += 'a' - 'A';
+  }
+#endif
+  return key;
 }
 
 FILE *openHook(E::a_const_char *name) {
   if (!ctx || ctx->remapped.empty())
     return nullptr;
-  auto it = ctx->remapped.find(name);
+#ifdef _WIN32
+  std::string_view path(name);
+  auto basename = path.substr(path.find_last_of("/\\") + 1);
+  if (!basename.empty() && basename.back() != '.' && basename.back() != ' ' &&
+      !ctx->overlayNames.count(overlayKey(basename)))
+    return nullptr;
+#endif
+  auto it = ctx->remapped.find(overlayKey(name));
   if (it == ctx->remapped.end()) {
+#ifdef _WIN32
+    char buf[_MAX_PATH];
+    if (!_fullpath(buf, name, sizeof(buf)))
+#else
     char buf[PATH_MAX];
     if (!realpath(name, buf))
+#endif
       return nullptr;
-    it = ctx->remapped.find(buf);
+    it = ctx->remapped.find(overlayKey(buf));
     if (it == ctx->remapped.end())
       return nullptr;
   }
   const std::string &content = *it->second;
+#ifdef _WIN32
+  FILE *file = temporaryFile();
+  if (!file)
+    return nullptr;
+  if (fwrite(content.data(), 1, content.size(), file) != content.size() ||
+      fseek(file, 0, SEEK_SET) != 0) {
+    fclose(file);
+    return nullptr;
+  }
+  return file;
+#else
   if (content.empty())
     return fopen("/dev/null", "r");
   return fmemopen((void *)content.data(), content.size(), "r");
+#endif
 }
 } // namespace
+
+extern "C" int edgls_clang_delayed_templates() {
+  return ctx && ctx->req->clang_delayed_templates;
+}
 
 void setBaseDirectory(const std::string &dir) { g_base_dir = dir; }
 
@@ -1439,8 +1549,13 @@ bool run(const Request &req, Unit &unit) {
   Ctx c;
   c.req = &req;
   c.unit = &unit;
-  for (auto &[path, content] : req.remapped)
-    c.remapped[path] = &content;
+  for (auto &[path, content] : req.remapped) {
+    auto key = overlayKey(path);
+#ifdef _WIN32
+    c.overlayNames.insert(key.substr(key.find_last_of('/') + 1));
+#endif
+    c.remapped[std::move(key)] = &content;
+  }
   ctx = &c;
   initOctl();
 
@@ -1477,9 +1592,20 @@ bool run(const Request &req, Unit &unit) {
     }
   }
   for (auto &ms : c.streams) {
+#ifdef _WIN32
+    if (ms->reader) {
+      rewind(ms->reader);
+      char buffer[4096];
+      size_t n;
+      while ((n = fread(buffer, 1, sizeof(buffer), ms->reader)) != 0)
+        unit.sarif.append(buffer, n);
+      fclose(ms->reader);
+    }
+#else
     if (ms->buf)
       unit.sarif.append(ms->buf, ms->size);
     free(ms->buf);
+#endif
   }
   return unit.completed;
 }
@@ -1498,7 +1624,21 @@ FILE *newOutputFile() {
   if (!ctx)
     return stderr;
   auto ms = std::make_unique<MemStream>();
+#ifdef _WIN32
+  ms->file = temporaryFile();
+  if (!ms->file)
+    return stderr;
+  int fd = _dup(_fileno(ms->file));
+  ms->reader = fd < 0 ? nullptr : _fdopen(fd, "rb");
+  if (!ms->reader) {
+    if (fd >= 0)
+      _close(fd);
+    fclose(ms->file);
+    return stderr;
+  }
+#else
   ms->file = open_memstream(&ms->buf, &ms->size);
+#endif
   FILE *ret = ms->file;
   ctx->streams.push_back(std::move(ms));
   return ret;

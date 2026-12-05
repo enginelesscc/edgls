@@ -300,6 +300,7 @@ struct IndexResult {
   std::vector<std::unique_ptr<IndexFile>> indexes;
   int n_errs = 0;
   std::string first_error;
+  std::string diagnosticSarif;
 };
 
 struct SemaManager;
@@ -310,7 +311,8 @@ namespace idx {
 void init();
 IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, const std::string &file,
                   const std::vector<const char *> &args,
-                  const std::vector<std::pair<std::string, std::string>> &remapped, bool all_linkages, bool &ok);
+                  const std::vector<std::pair<std::string, std::string>> &remapped, bool all_linkages,
+                  bool &ok, const std::string &requested = {}, bool collectWarnings = false);
 } // namespace idx
 } // namespace ccls
 

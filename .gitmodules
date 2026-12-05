@@ -1,3 +1,12 @@
 [submodule "third_party/rapidjson"]
 	path = third_party/rapidjson
 	url = https://github.com/Tencent/rapidjson
+[submodule "third_party/compiler"]
+	path = third_party/compiler
+	url = https://github.com/enginelesscc/compiler.git
+[submodule "third_party/softfloat"]
+	path = third_party/softfloat
+	url = https://github.com/enginelesscc/berkeley-softfloat-3.git
+[submodule "third_party/lz4"]
+	path = third_party/lz4
+	url = https://github.com/enginelesscc/lz4.git

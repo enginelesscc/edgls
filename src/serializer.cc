@@ -398,7 +398,7 @@ static std::mutex allocMutex;
 CachedHashStringRef internH(StringRef s) {
   if (s.empty())
     s = "";
-  CachedHashString hs(s);
+  CachedHashStringRef hs(s);
   std::lock_guard lock(allocMutex);
   auto r = strings.insert(hs);
   if (r.second) {

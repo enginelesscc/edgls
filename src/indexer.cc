@@ -363,24 +363,35 @@ struct EntityInfo {
 struct IndexParam {
   VFS &vfs;
   bool no_linkage;
+  const std::string &main;
+  const std::string &requested;
   edg::Unit &unit;
-  const std::vector<std::pair<std::string, std::string>> &remapped;
+  std::unordered_map<std::string, const std::string *> overlays;
   std::deque<File> files;
   // The front end has a file id for each inclusion of a file.
   std::vector<File *> fid2file;
   std::unordered_map<std::string, File *> path2file;
   std::vector<EntityInfo> entities;
 
-  IndexParam(VFS &vfs, bool no_linkage, edg::Unit &unit,
+  IndexParam(VFS &vfs, bool no_linkage, const std::string &main, const std::string &requested, edg::Unit &unit,
              const std::vector<std::pair<std::string, std::string>> &remapped)
-      : vfs(vfs), no_linkage(no_linkage), unit(unit), remapped(remapped) {}
+      : vfs(vfs), no_linkage(no_linkage), main(main), requested(requested), unit(unit) {
+    for (const auto &[name, content] : remapped) {
+      overlays[name] = &content;
+      if (auto resolved = realPath(name); !resolved.empty())
+        overlays[resolved] = &content;
+    }
+  }
 
   File &file(int fid) {
     if ((size_t)fid >= fid2file.size())
       fid2file.resize(fid + 1);
     if (File *f = fid2file[fid])
       return *f;
-    std::string path = unit.files[fid].path;
+    const auto &spelling = unit.files[fid].path;
+    if (auto cached = path2file.find(spelling); cached != path2file.end())
+      return *(fid2file[fid] = cached->second);
+    std::string path = spelling;
     std::string real = realPath(path);
     if (real.size())
       path = real;
@@ -392,20 +403,23 @@ struct IndexParam {
       f.path = path;
       if (auto t = lastWriteTime(path))
         f.mtime = *t;
-      const std::string *buffer = nullptr;
-      for (auto &[name, content] : remapped)
-        if (name == path || name == unit.files[fid].path || realPath(name) == path)
-          buffer = &content;
-      if (buffer)
-        f.text.init(*buffer);
-      else if (std::optional<std::string> content = readContent(path))
-        f.text.init(std::move(*content));
-      else
-        f.text.init("");
-      if (vfs.stamp(path, f.mtime, no_linkage ? 3 : 1))
-        f.db = std::make_unique<IndexFile>(path, f.text.content, no_linkage);
+      bool locals = no_linkage && (g_config->index.localSymbolsInHeaders || path == main || path == requested);
+      if (vfs.stamp(path, f.mtime, locals ? 3 : 1)) {
+        auto buffer = overlays.find(path);
+        if (buffer == overlays.end())
+          buffer = overlays.find(unit.files[fid].path);
+        if (buffer != overlays.end())
+          f.text.init(*buffer->second);
+        else if (std::optional<std::string> content = readContent(path))
+          f.text.init(std::move(*content));
+        else
+          f.text.init("");
+        f.db = std::make_unique<IndexFile>(path, "", locals);
+      }
     }
-    return *(fid2file[fid] = it->second);
+    auto *resolved = it->second;
+    if (spelling != path) path2file.emplace(spelling, resolved);
+    return *(fid2file[fid] = resolved);
   }
 
   IndexFile *consumeFile(int fid) { return fid >= 0 ? file(fid).db.get() : nullptr; }
@@ -456,7 +470,8 @@ public:
       return;
     File &f = param.file(o.loc.file);
     const edg::Entity &e = unit.entities[o.entity];
-    if (!param.no_linkage && e.is_local)
+    const edg::DeclarationExtent *decl = o.extent >= 0 ? &unit.declaration_extents[o.extent] : nullptr;
+    if (!db->no_linkage && e.is_local)
       return;
     Usr usr = param.usr(o.entity);
     Kind kind = toKind(e.kind);
@@ -495,9 +510,9 @@ public:
       role = role | Role::Call;
 
     auto extentOf = [&]() -> Range {
-      if (o.extent_begin.valid()) {
-        size_t b = f.text.offset(o.extent_begin.line, o.extent_begin.column),
-               en = f.text.offset(o.extent_end.line, o.extent_end.column);
+      if (decl && decl->begin.valid()) {
+        size_t b = f.text.offset(decl->begin.line, decl->begin.column),
+               en = f.text.offset(decl->end.line, decl->end.column);
         if (b != std::string::npos && en != std::string::npos && b <= en) {
           en = tokenEnd(text, en);
           // The front end may not know the body of a definition (e.g. a
@@ -569,10 +584,10 @@ public:
     };
     // The initializer as written, e.g. " = 1" or "{1}".
     auto initializer = [&]() -> std::string {
-      if (!o.init_begin.valid())
+      if (!decl || !decl->init_begin.valid())
         return "";
-      size_t b = f.text.offset(o.init_begin.line, o.init_begin.column),
-             en = f.text.offset(o.init_end.line, o.init_end.column);
+      size_t b = f.text.offset(decl->init_begin.line, decl->init_begin.column),
+             en = f.text.offset(decl->init_end.line, decl->init_end.column);
       if (b == std::string::npos || en == std::string::npos || b > en)
         return "";
       StringRef init(f.text.content.data() + b, tokenEnd(f.text.content, en) - b);
@@ -743,8 +758,8 @@ template <typename T> void uniquify(std::vector<T> &a) {
 }
 } // namespace
 
-const int IndexFile::kMajorVersion = 21;
-const int IndexFile::kMinorVersion = 0;
+const int IndexFile::kMajorVersion = 22;
+const int IndexFile::kMinorVersion = 1;
 
 IndexFile::IndexFile(const std::string &path, const std::string &contents, bool no_linkage)
     : path(path), no_linkage(no_linkage), file_contents(contents) {}
@@ -781,7 +796,8 @@ void init() {
 
 IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, const std::string &main,
                   const std::vector<const char *> &args,
-                  const std::vector<std::pair<std::string, std::string>> &remapped, bool no_linkage, bool &ok) {
+                  const std::vector<std::pair<std::string, std::string>> &remapped, bool no_linkage,
+                  bool &ok, const std::string &requested, bool collectWarnings) {
   ok = true;
   EdgInvocation inv;
   // e.g. .s
@@ -790,15 +806,21 @@ IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, c
   ok = false;
   edg::Request req;
   req.args = std::move(inv.args);
-  req.args.insert(req.args.begin(), "--no_warnings");
+  req.clang_delayed_templates = inv.clang_delayed_templates;
+  if (!collectWarnings)
+    req.args.insert(req.args.begin(), "--no_warnings");
   req.index = true;
   req.all_linkages = no_linkage;
-  if (wfiles->getContent(main).size())
-    req.remapped = remapped;
+  req.remapped = remapped;
 
   edg::Unit unit;
-  IndexParam param(*vfs, no_linkage, unit, req.remapped);
-  req.want_file = [&](int fid, const std::string &) { return param.consumeFile(fid) != nullptr; };
+  IndexParam param(*vfs, no_linkage, main, requested, unit, req.remapped);
+  req.file_scope = [&](int fid) {
+    auto *file = param.consumeFile(fid);
+    if (!file)
+      return edg::Request::FileScope::Skip;
+    return file->no_linkage ? edg::Request::FileScope::All : edg::Request::FileScope::Global;
+  };
   {
     llvm::CrashRecoveryContext crc;
     if (!crc.RunSafely([&]() { edg::run(req, unit); })) {
@@ -823,6 +845,8 @@ IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, c
     }
     return {};
   }
+  if (unit.n_errors && LOG_V_ENABLED(1))
+    LOG_V(1) << "front end diagnostics for " << main << ":\n" << unit.sarif;
   ok = true;
 
   Indexer indexer(param);
@@ -843,10 +867,13 @@ IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, c
       result.first_error = d.file + ":" + std::to_string(d.range.start.line + 1) + ": " + d.message;
       break;
     }
+  if (collectWarnings)
+    result.diagnosticSarif = std::move(unit.sarif);
   for (File &file : param.files) {
     if (!file.db)
       continue;
     std::unique_ptr<IndexFile> &entry = file.db;
+    entry->file_contents = std::move(file.text.content);
     entry->import_file = main;
     entry->args = args;
     entry->language = inv.lang;
@@ -886,15 +913,14 @@ IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, c
       uniquify(it.second.declarations);
     }
 
-    // Update dependencies for the file.
-    for (File &f : param.files) {
-      if (f.path.empty())
-        continue;
-      if (f.path == entry->path)
-        entry->mtime = f.mtime;
-      else if (f.path != entry->import_file)
-        entry->dependencies[llvm::CachedHashStringRef(intern(f.path))] = f.mtime;
-    }
+    entry->mtime = file.mtime;
+    // The TU record validates the entire include graph before its header
+    // records are loaded. Repeating that graph in every header turns a TU
+    // with N headers into O(N^2) serialized dependencies.
+    if (entry->path == main)
+      for (File &f : param.files)
+        if (!f.path.empty() && f.path != main)
+          entry->dependencies[llvm::CachedHashStringRef(intern(f.path))] = f.mtime;
     result.indexes.push_back(std::move(entry));
   }
   return result;

@@ -51,10 +51,9 @@ void DocumentUri::setPath(const std::string &path) {
   // file:///c%3A/Users/jacob/Desktop/superindex/indexer/full_tests
   raw_uri = path;
 
-  size_t index = raw_uri.find(':');
-  if (index == 1) { // widows drive letters must always be 1 char
-    raw_uri.replace(raw_uri.begin() + index, raw_uri.begin() + index + 1, "%3A");
-  }
+  const bool windows_drive = raw_uri.size() > 1 && raw_uri[1] == ':' &&
+                             ((raw_uri[0] >= 'A' && raw_uri[0] <= 'Z') ||
+                              (raw_uri[0] >= 'a' && raw_uri[0] <= 'z'));
 
   // subset of reserved characters from the URI standard
   // http://www.ecma-international.org/ecma-262/6.0/#sec-uri-syntax-and-semantics
@@ -68,8 +67,14 @@ void DocumentUri::setPath(const std::string &path) {
 #endif
 
   // clang-format off
-  for (char c : raw_uri)
+  for (size_t i = 0; i < raw_uri.size(); ++i) {
+    char c = raw_uri[i];
+    if (windows_drive && i == 1) {
+      t += "%3A";
+      continue;
+    }
     switch (c) {
+    case '%': t += "%25"; break;
     case ' ': t += "%20"; break;
     case '#': t += "%23"; break;
     case '$': t += "%24"; break;
@@ -83,6 +88,7 @@ void DocumentUri::setPath(const std::string &path) {
     case '@': t += "%40"; break;
     default: t += c; break;
     }
+  }
   // clang-format on
   raw_uri = std::move(t);
 }

@@ -29,6 +29,14 @@ namespace {
 struct CompilerInfo {
   bool ok = false;
   bool clang = false;
+  bool msvc = false;
+  int microsoft_version = 0;
+  long microsoft_full_version = 0;
+  bool target_x86 = false;
+  bool target_x64 = false;
+  bool defines_stdc = false;
+  int x86_arch = 0;
+  int x86_fp = 0;
   int gnu_version = 0;
   int clang_version = 0;
   long cplusplus = 0;
@@ -58,9 +66,66 @@ std::optional<std::string> runAndCapture(StringRef program, ArrayRef<StringRef> 
   return ret;
 }
 
+#ifdef _WIN32
+CompilerInfo queryMsvcCompiler(const std::string &compiler) {
+  CompilerInfo info;
+  info.msvc = true;
+  auto program = sys::findProgramByName(compiler);
+  if (!program)
+    return info;
+  int fd;
+  SmallString<128> source;
+  if (sys::fs::createTemporaryFile("edgls-msvc", "c", fd, source))
+    return info;
+  {
+    raw_fd_ostream os(fd, true);
+    os << "EDG_MSVERSION _MSC_VER _MSC_FULL_VER\n"
+          "#if defined(_M_IX86)\nEDG_ARCH_X86 _M_IX86\n"
+          "#elif defined(_M_X64)\nEDG_ARCH_X64\n#endif\n"
+          "#if defined(_M_IX86_FP)\nEDG_X86_FP _M_IX86_FP\n#endif\n";
+  }
+  std::vector<StringRef> args{*program, "/nologo", "/EP", "/TC", source};
+  auto output = runAndCapture(*program, args, false);
+  sys::fs::remove(source);
+  if (!output)
+    return info;
+  SmallVector<StringRef, 8> lines;
+  StringRef(*output).split(lines, '\n');
+  for (StringRef line : lines) {
+    line = line.trim();
+    if (line.consume_front("EDG_MSVERSION ")) {
+      auto [version, full] = line.trim().split(' ');
+      if (version.getAsInteger(10, info.microsoft_version) ||
+          full.trim().getAsInteger(10, info.microsoft_full_version))
+        return info;
+    } else if (line.consume_front("EDG_ARCH_X86 ")) {
+      info.target_x86 = true;
+      (void)line.trim().getAsInteger(10, info.x86_arch);
+    } else if (line == "EDG_ARCH_X64") {
+      info.target_x64 = true;
+    } else if (line.consume_front("EDG_X86_FP ")) {
+      (void)line.trim().getAsInteger(10, info.x86_fp);
+    }
+  }
+  info.ok = info.microsoft_version != 0;
+  return info;
+}
+
+const CompilerInfo &getMsvcCompilerInfo(const std::string &compiler) {
+  std::lock_guard lock(compiler_mutex);
+  std::vector<std::string> key{compiler, "msvc"};
+  auto it = compiler_cache.find(key);
+  if (it == compiler_cache.end())
+    it = compiler_cache.emplace(key, queryMsvcCompiler(compiler)).first;
+  return it->second;
+}
+#endif
+
 // Macros that the front end defines itself (see EDG's
 // util/make_predef_macro_table).
 bool isFrontEndMacro(StringRef name, bool clang) {
+  if (name == "_MSC_VER" || name == "_MSC_FULL_VER")
+    return true;
   static const char *const names[] = {
       "__cplusplus",           "__STDC_HOSTED__",         "__STDC_VERSION__",
       "__STDC__",              "__STDC_IEC_559__",        "__STDC_IEC_559_COMPLEX__",
@@ -104,12 +169,18 @@ std::string writeEdgBase(StringRef macros, bool clang) {
   if (!sys::path::cache_directory(dir))
     return "";
   sys::path::append(dir, "edgls", std::to_string(llvm::xxh3_64bits(content)));
-  SmallString<128> lib(dir);
-  sys::path::append(lib, "lib");
-  if (sys::fs::create_directories(lib, true, sys::fs::perms::owner_all))
-    return "";
-  sys::path::append(lib, "predefined_macros.txt");
-  if (!sys::fs::exists(lib)) {
+  std::vector<StringRef> libdirs{"lib"};
+#ifdef _WIN32
+  libdirs.push_back("lib_win32");
+#endif
+  for (StringRef libdir : libdirs) {
+    SmallString<128> lib(dir);
+    sys::path::append(lib, libdir);
+    if (sys::fs::create_directories(lib, true, sys::fs::perms::owner_all))
+      return "";
+    sys::path::append(lib, "predefined_macros.txt");
+    if (sys::fs::exists(lib))
+      continue;
     // Write atomically as other processes may read the file.
     int fd;
     SmallString<128> tmp;
@@ -174,8 +245,18 @@ CompilerInfo queryCompiler(const std::vector<std::string> &key) {
       clang[1] = (int)v;
     else if (name == "__clang_patchlevel__")
       clang[2] = (int)v;
+    else if (name == "_MSC_VER")
+      info.microsoft_version = (int)v;
+    else if (name == "_MSC_FULL_VER")
+      info.microsoft_full_version = v;
+    else if (name == "_M_IX86")
+      info.target_x86 = true;
+    else if (name == "_M_X64" || name == "_M_AMD64")
+      info.target_x64 = true;
     else if (name == "__cplusplus")
       info.cplusplus = v;
+    else if (name == "__STDC__")
+      info.defines_stdc = true;
     else if (name == "__STDC_VERSION__")
       info.stdc_version = v;
   }
@@ -223,6 +304,15 @@ const CompilerInfo &getCompilerInfo(const std::vector<std::string> &key) {
 
 std::string absolute(const std::string &dir, StringRef path) {
   SmallString<256> ret;
+#ifdef _WIN32
+  if (path.size() > 1 && (path[0] == '\\' || path[0] == '/') &&
+      path[1] != '\\' && path[1] != '/' && dir.size() >= 2 && dir[1] == ':') {
+    ret = StringRef(dir).take_front(2);
+    ret += path;
+    sys::path::remove_dots(ret, true);
+    return std::string(ret);
+  }
+#endif
   if (!sys::path::is_absolute(path))
     ret = dir;
   sys::path::append(ret, path);
@@ -322,6 +412,19 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
   }
   std::string compiler = args[i++];
   StringRef compiler_base = sys::path::filename(compiler);
+#ifdef _WIN32
+  std::string compiler_lower = compiler_base.lower();
+  bool cl_driver = compiler_lower == "cl.exe" || compiler_lower == "cl" ||
+                   compiler_lower == "clang-cl.exe" || compiler_lower == "clang-cl";
+  bool msvc_driver = compiler_lower == "cl.exe" || compiler_lower == "cl";
+  bool win32_target = StringRef(compiler).lower().find("hostx64\\x86\\") != std::string::npos ||
+                      StringRef(compiler).lower().find("hostx86\\x86\\") != std::string::npos;
+  if (msvc_driver && sys::path::parent_path(compiler).empty())
+    if (const char *arch = getenv("VSCMD_ARG_TGT_ARCH"))
+      win32_target = StringRef(arch).equals_insensitive("x86");
+#else
+  bool cl_driver = false, msvc_driver = false, win32_target = false;
+#endif
 
   std::string dir;
   std::string lang_opt;
@@ -329,6 +432,11 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
   std::vector<std::string> out, sys_after;
   const char *std_opt = nullptr;
   bool nostdinc = false, nostdincxx = false, no_warnings = false;
+  int msvc_runtime = 0; // 1: static CRT, 2: DLL CRT
+  bool msvc_debug_runtime = false;
+  std::optional<bool> clang_permissive, clang_delayed_override;
+  std::optional<bool> rtti;
+  std::string template_depth = "1024"; // Clang's default.
 
   auto next = [&](size_t &j) -> std::optional<std::string> {
     if (j + 1 < args.size())
@@ -350,7 +458,9 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
 
   for (size_t j = i; j < args.size(); j++) {
     StringRef a = args[j];
-    if (a.empty() || a[0] != '-')
+    if (cl_driver && (a.starts_with("/clang:") || a.starts_with("-clang:")))
+      a = a.drop_front(7);
+    if (a.empty() || (a[0] != '-' && !(cl_driver && a[0] == '/')))
       continue; // inputs
     auto joinedOrSep = [&](StringRef opt, std::string &val) {
       if (!a.starts_with(opt))
@@ -368,7 +478,74 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
       return false;
     };
     std::string v;
-    if (a.starts_with("-working-directory")) {
+    if (cl_driver && (joinedOrSep("-imsvc", v) || joinedOrSep("/imsvc", v))) {
+      out.insert(out.end(), {"--sys_include", absolute(dir, v)});
+    } else if (cl_driver && (joinedOrSep("/external:I", v) || joinedOrSep("/I", v))) {
+      out.insert(out.end(), {"-I", absolute(dir, v)});
+    } else if (cl_driver && joinedOrSep("/D", v)) {
+      out.push_back("-D" + v);
+    } else if (cl_driver && joinedOrSep("/U", v)) {
+      out.push_back("-U" + v);
+    } else if (cl_driver && joinedOrSep("/FI", v)) {
+      out.insert(out.end(), {"--preinclude", absolute(dir, v)});
+    } else if (cl_driver && (a.consume_front("/std:") || a.consume_front("-std:"))) {
+      if (msvc_driver && a == "c++14") std_opt = "--ms_c++14";
+      else if (msvc_driver && a == "c++17") std_opt = "--ms_c++17";
+      else if (msvc_driver && a == "c++20") std_opt = "--ms_c++20";
+      else if (msvc_driver && a == "c++23") std_opt = "--ms_c++23";
+      else if (msvc_driver && a == "c11") std_opt = "--ms_c11";
+      else if (msvc_driver && a == "c17") std_opt = "--ms_c17";
+      else if (msvc_driver && a == "c23") std_opt = "--ms_c23";
+      else if (a == "c++latest") std_opt = msvc_driver ? "--ms_c++latest" : "--c++26";
+      else {
+        std_opt = cxxStd(a);
+        if (!std_opt)
+          std_opt = cStd(a);
+      }
+      if (!msvc_driver && a != "c++latest")
+        search_flags.push_back(("-std=" + a).str());
+    } else if (cl_driver && (a == "/TP" || a == "-TP")) {
+      lang_opt = "c++";
+    } else if (cl_driver && (a == "/TC" || a == "-TC")) {
+      lang_opt = "c";
+    } else if (cl_driver && a == "/X") {
+      nostdinc = true;
+    } else if (cl_driver && (a == "/GR-" || a == "-GR-")) {
+      rtti = false;
+    } else if (cl_driver && (a == "/GR" || a == "-GR")) {
+      rtti = true;
+    } else if (cl_driver && (a == "/Zc:wchar_t-" || a == "-Zc:wchar_t-")) {
+      out.push_back("--no_wchar_t_keyword");
+    } else if (cl_driver && (a == "/Zc:wchar_t" || a == "-Zc:wchar_t")) {
+      out.push_back("--wchar_t_keyword");
+    } else if (msvc_driver && (a == "/Zc:__cplusplus" || a == "-Zc:__cplusplus")) {
+      out.push_back("--ms_cplusplus_std_value");
+    } else if (msvc_driver && (a == "/Zc:__cplusplus-" || a == "-Zc:__cplusplus-")) {
+      out.push_back("--no_ms_cplusplus_std_value");
+    } else if (msvc_driver && (a == "/permissive-" || a == "-permissive-")) {
+      out.push_back("--no_ms_permissive");
+    } else if (msvc_driver && (a == "/permissive" || a == "-permissive")) {
+      out.push_back("--ms_permissive");
+    } else if (cl_driver && !msvc_driver && (a == "/permissive-" || a == "-permissive-")) {
+      out.push_back("--alternative_tokens");
+      clang_permissive = false;
+    } else if (cl_driver && !msvc_driver && (a == "/permissive" || a == "-permissive")) {
+      out.push_back("--no_alternative_tokens");
+      clang_permissive = true;
+    } else if (cl_driver && !msvc_driver && a == "-fdelayed-template-parsing") {
+      clang_delayed_override = true;
+    } else if (cl_driver && !msvc_driver && a == "-fno-delayed-template-parsing") {
+      clang_delayed_override = false;
+    } else if (msvc_driver && (a == "/Zc:preprocessor" || a == "-Zc:preprocessor")) {
+      out.push_back("--ms_std_preprocessor");
+    } else if (msvc_driver && (a == "/Zc:preprocessor-" || a == "-Zc:preprocessor-")) {
+      out.push_back("--no_ms_std_preprocessor");
+    } else if (cl_driver && (a == "-MT" || a == "/MT" || a == "/MTd" || a == "-MTd" ||
+                             a == "-MD" || a == "/MD" || a == "/MDd" || a == "-MDd")) {
+      // These select the MSVC runtime; -MT is not GCC's dependency option.
+      msvc_runtime = a.contains("MD") ? 2 : 1;
+      msvc_debug_runtime = a.ends_with("d");
+    } else if (a.starts_with("-working-directory")) {
       if (a == "-working-directory")
         j++;
     } else if (a == "-isystem" || a == "-idirafter" || a == "-isystem-after") {
@@ -413,6 +590,7 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
       std_opt = cxxStd(a);
       if (!std_opt)
         std_opt = cStd(a);
+      search_flags.push_back(("-std=" + a).str());
     } else if (a == "-ansi") {
       std_opt = "ansi";
     } else if (a == "-nostdinc") {
@@ -427,10 +605,14 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
       out.push_back("--no_exceptions");
     } else if (a == "-fexceptions") {
       out.push_back("--exceptions");
-    } else if (a == "-fno-rtti") {
-      out.push_back("--no_rtti");
-    } else if (a == "-frtti") {
-      out.push_back("--rtti");
+    } else if (a == "-fno-rtti" || a == "-frtti") {
+      rtti = a == "-frtti";
+    } else if (a.consume_front("-ftemplate-depth=")) {
+      template_depth = a.str();
+    } else if (a == "-fno-operator-names") {
+      out.push_back("--no_alternative_tokens");
+    } else if (a == "-foperator-names") {
+      out.push_back("--alternative_tokens");
     } else if (a == "-funsigned-char") {
       out.push_back("--unsigned_chars");
     } else if (a == "-fsigned-char") {
@@ -442,13 +624,20 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
     } else if (a == "-target" || a == "--sysroot" || a == "-isysroot" || a == "--gcc-toolchain" ||
                a == "--gcc-install-dir") {
       search_flags.push_back(a.str());
-      if (auto n = next(j))
+      if (auto n = next(j)) {
+        if (a == "-target" && (StringRef(*n).starts_with("i686") || StringRef(*n).starts_with("i386")))
+          win32_target = true;
         search_flags.push_back(*n);
+      }
     } else if (a.starts_with("--target=") || a.starts_with("--sysroot=") || a.starts_with("-isysroot") ||
                a.starts_with("-stdlib=") || a.starts_with("--gcc-toolchain=") ||
                a.starts_with("--gcc-install-dir=") || a == "-m32" || a == "-m64" || a == "-mx32" ||
                a.starts_with("-march=") || a.starts_with("--config")) {
       search_flags.push_back(a.str());
+      if (a == "-m32" || a.contains("i686-") || a.contains("i386-"))
+        win32_target = true;
+      else if (a == "-m64" || a.contains("x86_64-") || a.contains("amd64-"))
+        win32_target = false;
     } else if (a == "-Xpreprocessor") {
       j++;
     } else if (skipsNextArg(a)) {
@@ -483,28 +672,103 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
     cxx = true;
   inv.lang = cxx ? LanguageId::Cpp : LanguageId::C;
 
-  std::vector<std::string> key{compiler, cxx ? "c++" : "c"};
+  std::string query_compiler = compiler;
+#ifdef _WIN32
+  if (cl_driver && !msvc_driver) {
+    SmallString<256> clang_path(sys::path::parent_path(compiler));
+    sys::path::append(clang_path, "clang.exe");
+    query_compiler = std::string(clang_path);
+  }
+#endif
+  std::vector<std::string> key{query_compiler, cxx ? "c++" : "c"};
   key.insert(key.end(), search_flags.begin(), search_flags.end());
-  const CompilerInfo *info = &getCompilerInfo(key);
+  const CompilerInfo *info;
+#ifdef _WIN32
+  if (msvc_driver) {
+    info = &getMsvcCompilerInfo(compiler);
+    if (!info->ok) {
+      LOG_S(ERROR) << "cannot query MSVC compiler " << compiler;
+      return false;
+    }
+  } else
+#endif
+    info = &getCompilerInfo(key);
   if (!info->ok) {
     key[0] = cxx ? "c++" : "cc";
     info = &getCompilerInfo(key);
   }
+#ifdef _WIN32
+  if (cl_driver && info->ok) {
+    if (info->target_x86)
+      win32_target = true;
+    else if (info->target_x64)
+      win32_target = false;
+    else {
+      LOG_S(ERROR) << "unsupported or undetected Windows compiler target for " << compiler;
+      return false;
+    }
+  }
+#endif
 
   std::vector<std::string> &res = inv.args;
   res.clear();
+#ifdef _WIN32
+  // Check instantiated function bodies as real Windows compilers do.  The
+  // automatic prelinker is disabled in this build, so this does not write
+  // template-instantiation files beside project sources.
+  if (cxx) {
+    res.push_back("--instantiate");
+    res.push_back("used");
+  }
+#endif
   if (info->edg_base.size()) {
     res.push_back("--edg_base_dir");
     res.push_back(info->edg_base);
   }
-  if (info->clang) {
+  if (info->msvc) {
+    res.push_back("--microsoft");
+    if (info->microsoft_version)
+      res.push_back("--microsoft_version=" + std::to_string(info->microsoft_version));
+    if (info->microsoft_full_version)
+      res.push_back("--microsoft_build_number=" + std::to_string(info->microsoft_full_version % 100000));
+    if (info->target_x86 && info->x86_arch)
+      res.push_back("-D_M_IX86=" + std::to_string(info->x86_arch));
+    if (info->target_x86 && info->x86_fp)
+      res.push_back("-D_M_IX86_FP=" + std::to_string(info->x86_fp));
+    if (info->target_x64) {
+      res.push_back("-D_M_X64=100");
+      res.push_back("-D_M_AMD64=100");
+    }
+  } else if (info->clang) {
     // The front end picks a GNU version matching the clang version.
     res.push_back("--clang");
     res.push_back("--clang_version=" + std::to_string(info->clang_version));
+    if (cl_driver) {
+      res.push_back("--ms_compatibility");
+      if (info->microsoft_version) {
+        res.push_back("--microsoft_version=" + std::to_string(info->microsoft_version));
+        res.push_back("-D_MSC_VER=" + std::to_string(info->microsoft_version));
+      }
+      if (info->microsoft_full_version)
+        res.push_back("-D_MSC_FULL_VER=" + std::to_string(info->microsoft_full_version));
+    }
   } else {
     res.push_back(cxx ? "--g++" : "--gcc");
     res.push_back("--gnu_version=" + std::to_string(info->gnu_version ? info->gnu_version : 140000));
   }
+#ifdef _WIN32
+  if (win32_target) {
+    res.push_back("--target");
+    res.push_back("win32");
+  }
+  if (cl_driver && (msvc_runtime || msvc_driver)) {
+    res.push_back("-D_MT=1");
+    if (msvc_runtime == 2)
+      res.push_back("-D_DLL=1");
+    if (msvc_debug_runtime)
+      res.push_back("-D_DEBUG=1");
+  }
+#endif
   if (!cxx) {
     res.push_back("--c");
     if (std_opt && StringRef(std_opt) == "ansi")
@@ -514,13 +778,50 @@ bool buildEdgInvocation(const std::vector<const char *> &args, const std::string
   } else {
     if (std_opt && StringRef(std_opt) == "ansi")
       std_opt = "--c++03";
-    if (!std_opt || !StringRef(std_opt).starts_with("--c++"))
-      std_opt = info->cplusplus ? cxxStdFromMacro(info->cplusplus) : "--c++17";
+    if (!std_opt || (!StringRef(std_opt).starts_with("--c++") &&
+                     !StringRef(std_opt).starts_with("--ms_c++")))
+      std_opt = info->cplusplus ? cxxStdFromMacro(info->cplusplus) :
+                msvc_driver ? "--ms_c++14" : "--c++17";
   }
   res.push_back(std_opt);
+  if (cxx && rtti)
+    res.push_back(*rtti ? "--rtti" : "--no_rtti");
+  if (cxx && info->clang) {
+    res.push_back("--pending_instantiations");
+    res.push_back(template_depth);
+  }
+  if (cl_driver && info->clang && !info->defines_stdc)
+    res.push_back("-U__STDC__");
+  if (cl_driver && !msvc_driver && cxx) {
+    StringRef standard(std_opt);
+    bool delayed_by_standard = standard == "--c++03" || standard == "--c++11" ||
+                               standard == "--c++14" || standard == "--c++17";
+    inv.clang_delayed_templates = clang_delayed_override.value_or(
+        clang_permissive.value_or(delayed_by_standard));
+  } else {
+    inv.clang_delayed_templates = false;
+  }
+  // clang-cl recognizes C++ alternative operator spellings by default, even
+  // though EDG's Microsoft-compatibility mode otherwise disables them.
+  if (cl_driver && !msvc_driver && cxx)
+    res.push_back("--alternative_tokens");
   if (no_warnings)
     res.push_back("--no_warnings");
   res.insert(res.end(), out.begin(), out.end());
+#ifdef _WIN32
+  if (cl_driver && !nostdinc) {
+    if (const char *includes = getenv("INCLUDE")) {
+      SmallVector<StringRef, 16> dirs;
+      StringRef(includes).split(dirs, ';', -1, false);
+      for (StringRef d : dirs) {
+        res.push_back("--sys_include");
+        res.push_back(d.str());
+      }
+    } else {
+      LOG_S(WARNING) << "INCLUDE is not set; start edgls from the matching MSVC developer environment";
+    }
+  }
+#endif
   if (!nostdinc)
     for (const std::string &d : info->system_dirs) {
       if (nostdincxx && StringRef(d).contains("/c++/"))

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "utils.hh"
-
 #include "log.hh"
 #include "message_handler.hh"
 #include "pipeline.hh"
@@ -12,13 +11,18 @@
 
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
+#ifdef _WIN32
+#include <llvm/Support/Windows/WindowsSupport.h>
+#endif
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
 #include <assert.h>
 #include <ctype.h>
-#include <errno.h>
 #include <functional>
+#include <mutex>
 #include <regex>
 #include <string.h>
 #include <unordered_map>
@@ -144,32 +148,85 @@ bool normalizeFolder(std::string &path) {
 }
 
 std::optional<int64_t> lastWriteTime(const std::string &path) {
+#ifdef _WIN32
+  // Dependency checks only need a timestamp. Asking for an inode/UniqueID
+  // opens and closes a handle for every inclusion, even on a warm workspace.
+  SmallVector<wchar_t, 260> wide;
+  WIN32_FILE_ATTRIBUTE_DATA attrs;
+  if (!sys::windows::widenPath(path, wide)) {
+    if (!GetFileAttributesExW(wide.data(), GetFileExInfoStandard, &attrs))
+      return {};
+    if (!(attrs.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return sys::toTimeT(sys::toTimePoint(attrs.ftLastWriteTime));
+  }
+#endif
   sys::fs::file_status status;
   if (sys::fs::status(path, status))
     return {};
   return sys::toTimeT(status.getLastModificationTime());
 }
 
-std::optional<std::string> readContent(const std::string &filename) {
-  char buf[4096];
-  std::string ret;
-  FILE *f = fopen(filename.c_str(), "rb");
-  if (!f)
+namespace {
+struct DiskSnapshot {
+  sys::fs::file_status status;
+  std::shared_ptr<const std::string> bytes;
+};
+std::mutex diskMutex;
+std::unordered_map<std::string, DiskSnapshot> diskSnapshots;
+} // namespace
+
+void invalidateSharedFileContent(const std::string &filename) {
+  std::lock_guard lock(diskMutex);
+  diskSnapshots.erase(filename);
+}
+
+std::shared_ptr<const std::string> sharedFileContent(const std::string &filename) {
+  auto same = [](const auto &a, const auto &b) {
+    return a.getUniqueID() == b.getUniqueID() && a.getSize() == b.getSize() &&
+           a.getLastModificationTime() == b.getLastModificationTime();
+  };
+  sys::fs::file_status current;
+  if (sys::fs::status(filename, current))
     return {};
-  size_t n;
-  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
-    ret.append(buf, n);
-  fclose(f);
-  return ret;
+  {
+    std::lock_guard lock(diskMutex);
+    auto it = diskSnapshots.find(filename);
+    if (it != diskSnapshots.end() && same(current, it->second.status))
+      return it->second.bytes;
+  }
+  auto content = readContent(filename);
+  if (!content)
+    return {};
+  auto bytes = std::make_shared<const std::string>(std::move(*content));
+  sys::fs::file_status after;
+  if (bytes->size() <= 2 * 1024 * 1024 && !sys::fs::status(filename, after) && same(current, after)) {
+    std::lock_guard lock(diskMutex);
+    if (diskSnapshots.size() >= 32 && !diskSnapshots.count(filename))
+      diskSnapshots.erase(diskSnapshots.begin());
+    diskSnapshots[filename] = {after, bytes};
+  }
+  return bytes;
+}
+
+std::optional<std::string> readContent(const std::string &filename) {
+  auto buffer = MemoryBuffer::getFileAsStream(filename);
+  if (!buffer)
+    return {};
+  return (*buffer)->getBuffer().str();
 }
 
 void writeToFile(const std::string &filename, const std::string &content) {
-  FILE *f = fopen(filename.c_str(), "wb");
-  if (!f || (content.size() && fwrite(content.c_str(), content.size(), 1, f) != 1)) {
-    LOG_S(ERROR) << "failed to write to " << filename << ' ' << strerror(errno);
-    return;
+  std::error_code ec;
+  raw_fd_ostream stream(filename, ec);
+  if (!ec) {
+    stream << content;
+    stream.close();
+    ec = stream.error();
   }
-  fclose(f);
+  if (ec) {
+    LOG_S(ERROR) << "failed to write to " << filename << ' ' << ec.message();
+    stream.clear_error();
+  }
 }
 
 // Find discontinous |search| in |content|.

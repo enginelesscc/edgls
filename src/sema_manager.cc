@@ -100,30 +100,75 @@ void *diagnosticMain(void *manager_) {
     SemaManager::DiagTask task = manager->diag_tasks.dequeue();
     if (pipeline::g_quit.load(std::memory_order_relaxed))
       break;
-    int64_t wait =
-        task.wait_until -
-        chrono::duration_cast<chrono::milliseconds>(chrono::high_resolution_clock::now().time_since_epoch()).count();
-    if (wait > 0)
-      std::this_thread::sleep_for(chrono::duration<int64_t, std::milli>(std::min(wait, task.debounce)));
-
-    Project::Entry entry = manager->project_->findEntry(task.path, false, false);
-    EdgInvocation inv;
-    if (!buildEdgInvocation(entry.args, task.path, inv))
+    bool ready = false;
+    while (!pipeline::g_quit.load(std::memory_order_relaxed)) {
+      int64_t wait = 0;
+      {
+        std::lock_guard lock(manager->diag_mutex);
+        auto it = manager->next_diag.find(task.path);
+        if (it == manager->next_diag.end()) {
+          manager->queued_diag.erase(task.path);
+          break;
+        }
+        int64_t now = chrono::duration_cast<chrono::milliseconds>(
+            chrono::high_resolution_clock::now().time_since_epoch()).count();
+        wait = it->second - now;
+        if (wait <= 0) {
+          manager->queued_diag.erase(task.path);
+          ready = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(chrono::milliseconds(std::min<int64_t>(wait, 100)));
+    }
+    if (!ready)
       continue;
+
+    if (g_config->index.staged)
+      setBackgroundIndexerPriority();
     edg::Request req;
-    req.args = std::move(inv.args);
-    req.index = false;
+    std::optional<std::string> collected;
+    uint64_t revision = 0;
     std::string content;
+    int version = 0;
+    bool document_open = false;
     {
       std::lock_guard lock(manager->wfiles->mutex);
+      {
+        std::lock_guard diagLock(manager->diag_mutex);
+        auto &results = manager->collectedDiagnostics;
+        if (auto it = results.find(task.path); it != results.end()) {
+          if (it->second.first == manager->wfiles->projectRevision)
+            collected = std::move(it->second.second);
+          results.erase(it);
+        }
+      }
       for (auto &[path, wf] : manager->wfiles->files) {
-        req.remapped.emplace_back(path, wf->buffer_content);
-        if (path == task.path)
+        if (!collected)
+          req.remapped.emplace_back(path, wf->buffer_content);
+        if (path == task.path) {
           content = wf->buffer_content;
+          version = wf->version;
+          revision = wf->revision;
+          document_open = true;
+        }
       }
     }
+    if (!document_open)
+      continue;
     edg::Unit unit;
-    {
+    if (collected) {
+      unit.sarif = std::move(*collected);
+      LOG_V(1) << "use indexed diagnostics for " << task.path;
+    } else {
+      auto entry = manager->project_->findEntry(task.path, false, false);
+      EdgInvocation inv;
+      if (!buildEdgInvocation(entry.args, task.path, inv))
+        continue;
+      req.args = std::move(inv.args);
+      req.clang_delayed_templates = inv.clang_delayed_templates;
+      req.index = false;
+      LOG_V(1) << "diagnostic parse start " << task.path;
       llvm::CrashRecoveryContext crc;
       if (!crc.RunSafely([&]() { edg::run(req, unit); })) {
         LOG_S(ERROR) << "the front end crashed for " << task.path;
@@ -175,12 +220,18 @@ void *diagnosticMain(void *manager_) {
       }
     }
 
+    bool publish = false;
     {
       std::lock_guard lock(manager->wfiles->mutex);
-      if (WorkingFile *wf = manager->wfiles->getFileUnlocked(task.path))
-        wf->diagnostics = ls_diags;
+      if (WorkingFile *wf = manager->wfiles->getFileUnlocked(task.path)) {
+        if (wf->revision == revision && wf->version == version && wf->buffer_content == content) {
+          wf->diagnostics = ls_diags;
+          publish = true;
+        }
+      }
     }
-    manager->on_diagnostic_(task.path, ls_diags);
+    if (publish)
+      manager->on_diagnostic_(task.path, ls_diags);
   }
   pipeline::threadLeave();
   return nullptr;
@@ -242,6 +293,11 @@ SemaManager::SemaManager(Project *project, WorkingFiles *wfiles, OnDiagnostic on
   spawnThread(ccls::diagnosticMain, this);
 }
 
+void SemaManager::storeDiagnostics(const std::string &path, uint64_t generation, std::string sarif) {
+  std::lock_guard lock(diag_mutex);
+  collectedDiagnostics.insert_or_assign(path, std::make_pair(generation, std::move(sarif)));
+}
+
 void SemaManager::scheduleDiag(const std::string &path, int debounce) {
   static GroupMatch match(g_config->diagnostics.whitelist, g_config->diagnostics.blacklist);
   if (!match.matches(path))
@@ -251,15 +307,15 @@ void SemaManager::scheduleDiag(const std::string &path, int debounce) {
   bool flag = false;
   {
     std::lock_guard lock(diag_mutex);
-    int64_t &next = next_diag[path];
-    auto &d = g_config->diagnostics;
-    if (next <= now || now - next > std::max(d.onChange, std::max(d.onChange, d.onSave))) {
-      next = now + debounce;
-      flag = true;
-    }
+    next_diag[path] = now + debounce;
+    flag = queued_diag.insert(path).second;
   }
   if (flag)
-    diag_tasks.pushBack({path, now + debounce, debounce}, false);
+    diag_tasks.pushBack({path, now + debounce, debounce}, true);
+}
+
+void SemaManager::prioritizeDiag(const std::string &path) {
+  diag_tasks.promotePriority([&](const DiagTask &task) { return task.path == path; });
 }
 
 void SemaManager::onView(const std::string &path) {
@@ -280,11 +336,13 @@ void SemaManager::onSave(const std::string &path) {
 void SemaManager::onClose(const std::string &path) {
   std::lock_guard lock(diag_mutex);
   next_diag.erase(path);
+  collectedDiagnostics.erase(path);
 }
 
 void SemaManager::clear() {
   std::lock_guard lock(diag_mutex);
   next_diag.clear();
+  collectedDiagnostics.clear();
 }
 
 void SemaManager::quit() { diag_tasks.pushBack({}); }

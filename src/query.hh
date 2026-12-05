@@ -82,7 +82,15 @@ struct QueryVar : QueryEntity<QueryVar, VarDef> {
   std::vector<Use> uses;
 };
 
+struct SyntaxPreview;
 struct IndexUpdate {
+  std::shared_ptr<SyntaxPreview> preview;
+  bool scalarOnly = false;
+  bool cursorOnly = false;
+  uint64_t inputGeneration = 0;
+  bool needsFreshTypes = false;
+  std::string finishedPath;
+  uint64_t finishedRevision = 0;
   // Creates a new IndexUpdate based on the delta from previous to current. If
   // no delta computation should be done just pass null for previous.
   static IndexUpdate createDelta(IndexFile *previous, IndexFile *current);

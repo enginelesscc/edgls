@@ -69,17 +69,19 @@ struct Entity {
   std::vector<std::pair<int, int64_t>> fields;
 };
 
+struct DeclarationExtent {
+  // Inclusive positions of the first and last tokens.
+  Loc begin, end;
+  // Variables: the initializer, including "=" if present.
+  Loc init_begin, init_end;
+};
+
 struct Occurrence {
   int entity;
   uint16_t role;
   Loc loc;
-  // End of the name, if known (exclusive). Otherwise one token is assumed.
-  Loc loc_end;
-  // Declarations and definitions: the extent of the declaration (inclusive
-  // end position of the last token).
-  Loc extent_begin, extent_end;
-  // Variables: the initializer, including "=" if present.
-  Loc init_begin, init_end;
+  // Index into Unit::declaration_extents, when supplied by the front end.
+  int extent = -1;
   // The function whose body contains this reference, or -1.
   int container = -1;
 };
@@ -108,6 +110,7 @@ struct Unit {
   std::vector<SkippedRange> skipped;
   std::vector<Entity> entities;
   std::vector<Occurrence> occurrences;
+  std::vector<DeclarationExtent> declaration_extents;
   // Diagnostics in the SARIF format.
   std::string sarif;
   int n_errors = 0;
@@ -124,9 +127,11 @@ struct Request {
   bool index = true;
   // Also index entities without linkage (locals, parameters).
   bool all_linkages = true;
-  // If set, called once for each file; occurrences in files for which it
-  // returns false are not collected.
-  std::function<bool(int file, const std::string &path)> want_file;
+  // Effective clang-cl delayed-template-parsing mode for this invocation.
+  bool clang_delayed_templates = false;
+  enum class FileScope : uint8_t { Unknown, Skip, Global, All };
+  // Called once per file to select which occurrences to collect.
+  std::function<FileScope(int file)> file_scope;
 };
 
 // Run the front end. Can be called concurrently from different threads.

@@ -89,7 +89,9 @@ public:
     else
       (queue_.*Push)(std::move(t));
     ++total_count_;
-    waiter_->cv.notify_one();
+    // A priority-only worker and regular workers can share this waiter.
+    // Wake both kinds so background work cannot wake only the reserved worker.
+    waiter_->cv.notify_all();
   }
 
   void pushBack(T &&t, bool priority = false) { push<&std::deque<T>::push_back>(std::move(t), priority); }
@@ -150,6 +152,36 @@ public:
     if (queue_.size())
       return execute(&queue_);
     return std::nullopt;
+  }
+
+  std::optional<T> tryPopPriority() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (priority_.empty())
+      return std::nullopt;
+    auto value = std::move(priority_.front());
+    priority_.pop_front();
+    --total_count_;
+    return value;
+  }
+
+  template <typename Predicate> bool promotePriority(Predicate matches) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = priority_.begin(); it != priority_.end(); ++it) {
+      if (matches(*it)) {
+        auto value = std::move(*it);
+        priority_.erase(it);
+        priority_.push_front(std::move(value));
+        waiter_->cv.notify_all();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool waitForPriority(std::atomic<bool> &quit) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    waiter_->cv.wait(lock, [&] { return quit.load(std::memory_order_relaxed) || !priority_.empty(); });
+    return quit.load(std::memory_order_relaxed);
   }
 
   template <typename Fn> void apply(Fn fn) {

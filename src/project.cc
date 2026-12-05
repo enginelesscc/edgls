@@ -12,11 +12,13 @@
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringSet.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/GlobPattern.h>
 #include <llvm/Support/LineIterator.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Program.h>
+#include <llvm/Support/StringSaver.h>
 
 #include <rapidjson/document.h>
 #include <rapidjson/writer.h>
@@ -163,6 +165,17 @@ std::vector<const char *> getFallback(const std::string &path) {
 
 // Split a command line like a POSIX shell (without expansions).
 std::vector<std::string> splitCommandLine(StringRef cmd) {
+#ifdef _WIN32
+  BumpPtrAllocator allocator;
+  StringSaver saver(allocator);
+  SmallVector<const char *, 32> tokens;
+  cl::TokenizeWindowsCommandLine(cmd, saver, tokens);
+  std::vector<std::string> result;
+  for (const char *token : tokens)
+    if (token)
+      result.emplace_back(token);
+  return result;
+#else
   std::vector<std::string> ret;
   std::string cur;
   bool has = false;
@@ -198,6 +211,7 @@ std::vector<std::string> splitCommandLine(StringRef cmd) {
   if (has)
     ret.push_back(std::move(cur));
   return ret;
+#endif
 }
 
 // Expand response files (@file), which build systems use for long command
@@ -223,11 +237,12 @@ struct CompileCommand {
 };
 
 std::optional<std::vector<CompileCommand>> loadCompileCommands(const std::string &path) {
-  std::optional<std::string> content = readContent(path);
+  // Large compilation databases can share read-only pages across running servers.
+  auto content = MemoryBuffer::getFile(path);
   if (!content)
     return std::nullopt;
   rapidjson::Document doc;
-  doc.Parse(content->c_str());
+  doc.Parse((*content)->getBufferStart(), (*content)->getBufferSize());
   if (doc.HasParseError() || !doc.IsArray())
     return std::nullopt;
   std::vector<CompileCommand> ret;
@@ -431,6 +446,7 @@ void Project::loadDirectory(const std::string &root, Project::Folder &folder) {
       LOG_S(ERROR) << "failed to load " << path.c_str();
   } else {
     LOG_S(INFO) << "loaded " << path.c_str();
+    std::unordered_map<std::string, std::string> directories;
     for (CompileCommand &cmd : *cdb) {
       Project::Entry entry;
       entry.root = root;
@@ -438,11 +454,15 @@ void Project::loadDirectory(const std::string &root, Project::Folder &folder) {
 
       // If workspace folder is real/ but entries use symlink/, convert to
       // real/.
-      entry.directory = realPath(resolveIfRelative(root, cmd.directory));
-      entry.directory.push_back('/');
-      normalizeFolder(entry.directory);
-      entry.directory.pop_back();
-      doPathMapping(entry.directory);
+      auto [dir, inserted] = directories.try_emplace(cmd.directory);
+      if (inserted) {
+        auto &mapped = dir->second;
+        mapped = realPath(resolveIfRelative(root, cmd.directory)) + '/';
+        normalizeFolder(mapped);
+        mapped.pop_back();
+        doPathMapping(mapped);
+      }
+      entry.directory = dir->second;
       entry.filename = realPath(resolveIfRelative(entry.directory, cmd.filename));
       normalizeFolder(entry.filename);
       doPathMapping(entry.filename);
@@ -456,7 +476,7 @@ void Project::loadDirectory(const std::string &root, Project::Folder &folder) {
       }
       entry.compdb_size = entry.args.size();
       if (seen.insert(entry.filename).second)
-        folder.entries.push_back(entry);
+        folder.entries.push_back(std::move(entry));
     }
   }
 
@@ -627,7 +647,7 @@ void Project::index(WorkingFiles *wfiles, const RequestId &id) {
     }
   }
 
-  pipeline::loaded_ts = pipeline::tick;
+  pipeline::loaded_ts = pipeline::tick.load();
   // Dummy request to indicate that project is loaded and
   // trigger refreshing semantic highlight for all working files.
   pipeline::index("", {}, IndexMode::Background, false);
@@ -647,12 +667,13 @@ void Project::indexRelated(const std::string &path) {
     if (StringRef(path).startswith(root)) {
       for (const Project::Entry &entry : folder.entries) {
         std::string reason;
+        if (sys::path::stem(entry.filename) != stem || entry.filename == path || !match.matches(entry.filename, &reason))
+          continue;
         args = entry.args;
         args.insert(args.end(), extra_args.begin(), extra_args.end());
         args.push_back(intern("-working-directory=" + entry.directory));
         args.insert(args.begin() + 1, prepend_args.begin(), prepend_args.end());
-        if (sys::path::stem(entry.filename) == stem && entry.filename != path && match.matches(entry.filename, &reason))
-          pipeline::index(entry.filename, args, IndexMode::Background, true);
+        pipeline::index(entry.filename, args, IndexMode::Background, true);
       }
       break;
     }

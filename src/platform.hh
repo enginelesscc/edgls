@@ -16,5 +16,6 @@ void freeUnusedMemory();
 // Stop self and wait for SIGCONT.
 void traceMe();
 
+void setBackgroundIndexerPriority();
 void spawnThread(void *(*fn)(void *), void *arg);
 } // namespace ccls

@@ -13,6 +13,7 @@ struct EdgInvocation {
   // Front end options, ending with the main file.
   std::vector<std::string> args;
   LanguageId lang = LanguageId::Unknown;
+  bool clang_delayed_templates = false;
 };
 
 // Translate a GCC/Clang command line (args[0] is the compiler) compiling

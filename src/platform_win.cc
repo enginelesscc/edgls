@@ -19,6 +19,11 @@
 #include <thread>
 
 namespace ccls {
+namespace pipeline {
+void threadEnter();
+void threadLeave();
+}
+
 std::string normalizePath(llvm::StringRef path) {
   TCHAR buffer[MAX_PATH] = TEXT("");
   TCHAR **lpp_part = {NULL};
@@ -39,7 +44,31 @@ void freeUnusedMemory() {}
 // TODO Wait for debugger to attach
 void traceMe() {}
 
-void spawnThread(void *(*fn)(void *), void *arg) { std::thread(fn, arg).detach(); }
+void setBackgroundIndexerPriority() {
+  // Windows background mode also throttles paging and file I/O. Lower just
+  // the CPU priority so the parser can keep its working set resident.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+void spawnThread(void *(*fn)(void *), void *arg) {
+  // Match the POSIX implementation: the worker releases this registration
+  // when it exits, and shutdown waits for all registered workers.
+  pipeline::threadEnter();
+  std::thread worker;
+  try {
+    worker = std::thread(fn, arg);
+  } catch (...) {
+    pipeline::threadLeave();
+    throw;
+  }
+  try {
+    worker.detach();
+  } catch (...) {
+    if (worker.joinable())
+      worker.join();
+    throw;
+  }
+}
 } // namespace ccls
 
 #endif

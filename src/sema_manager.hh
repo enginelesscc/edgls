@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ccls {
@@ -48,7 +49,10 @@ struct SemaManager {
 
   SemaManager(Project *project, WorkingFiles *wfiles, OnDiagnostic on_diagnostic, OnDropped on_dropped);
 
+  // One-shot diagnostic output from indexing the same open translation unit.
+  void storeDiagnostics(const std::string &path, uint64_t generation, std::string sarif);
   void scheduleDiag(const std::string &path, int debounce);
+  void prioritizeDiag(const std::string &path);
   void onView(const std::string &path);
   void onSave(const std::string &path);
   void onClose(const std::string &path);
@@ -62,6 +66,8 @@ struct SemaManager {
 
   std::mutex diag_mutex;
   std::unordered_map<std::string, int64_t> next_diag;
+  std::unordered_set<std::string> queued_diag;
+  std::unordered_map<std::string, std::pair<uint64_t, std::string>> collectedDiagnostics;
   ThreadedQueue<DiagTask> diag_tasks;
 };
 

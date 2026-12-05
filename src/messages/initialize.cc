@@ -4,6 +4,7 @@
 #include "filesystem.hh"
 #include "log.hh"
 #include "message_handler.hh"
+#include "syntax_preview.hh"
 #include "pipeline.hh"
 #include "platform.hh"
 #include "project.hh"
@@ -17,9 +18,9 @@
 #include <rapidjson/document.h>
 #include <rapidjson/writer.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <stdlib.h>
-#include <thread>
 
 namespace ccls {
 using namespace llvm;
@@ -59,9 +60,9 @@ const char *const kTokenTypes[] = {
     "parameter",
     "staticMethod",
     "macro",
+    "keyword",
 };
-static_assert(std::size(kTokenTypes) ==
-              int(SymbolKind::FirstNonStandard) + int(SymbolKind::LastExtension) - int(SymbolKind::FirstExtension) + 1);
+static_assert(std::size(kTokenTypes) == previewKeyword + 1);
 
 const char *const kTokenModifiers[] = {
 #define TOKEN_MODIFIER(name, str) str,
@@ -298,21 +299,21 @@ REFLECT_STRUCT(DidChangeWatchedFilesRegistration::Option, watchers);
 REFLECT_STRUCT(DidChangeWatchedFilesRegistration, id, method, registerOptions);
 REFLECT_STRUCT(RegistrationParam, registrations);
 
+struct IndexerThread {
+  MessageHandler *handler;
+  IndexWorker worker;
+  int number = 0;
+};
+
 void *indexer(void *arg_) {
-  MessageHandler *h;
-  int idx;
-  auto *arg = static_cast<std::pair<MessageHandler *, int> *>(arg_);
-  std::tie(h, idx) = *arg;
-  delete arg;
-  std::string name = "indexer" + std::to_string(idx);
+  std::unique_ptr<IndexerThread> arg(static_cast<IndexerThread *>(arg_));
+  auto [h, worker, idx] = *arg;
+  std::string name = worker == IndexWorker::Cache ? "indexer-cache" :
+                     worker == IndexWorker::Interactive ? "indexer-interactive" : "indexer" + std::to_string(idx);
   set_thread_name(name.c_str());
-  // Don't lower priority on __APPLE__. getpriority(2) says "When setting a
-  // thread into background state the scheduling priority is set to lowest
-  // value, disk and network IO are throttled."
-#if LLVM_ENABLE_THREADS && !defined(__APPLE__)
-  set_thread_priority(ThreadPriority::Background);
-#endif
-  pipeline::indexer_Main(h->manager, h->vfs, h->project, h->wfiles);
+  if (worker == IndexWorker::Background)
+    setBackgroundIndexerPriority();
+  pipeline::indexer_Main(h->manager, h->vfs, h->project, h->wfiles, worker);
   pipeline::threadLeave();
   return nullptr;
 }
@@ -346,7 +347,7 @@ void do_initialize(MessageHandler *m, InitializeParam &param, ReplyOnce &reply) 
 
     if (g_config->cache.directory.size()) {
       SmallString<256> path(g_config->cache.directory);
-#if LLVM_VERSION_MAJOR >= 22
+#if LLVM_VERSION_MAJOR >= 23
       sys::path::make_absolute(project_path, path);
 #else
       sys::fs::make_absolute(project_path, path);
@@ -373,6 +374,13 @@ void do_initialize(MessageHandler *m, InitializeParam &param, ReplyOnce &reply) 
   if (g_config->edg.baseDir.empty())
     g_config->edg.baseDir = getDefaultEdgBaseDirectory();
   LOG_S(INFO) << "use EDG base directory " << g_config->edg.baseDir;
+
+  if (g_config->index.staged)
+    spawnThread([](void *) -> void * {
+      primeSyntaxPreview();
+      pipeline::threadLeave();
+      return nullptr;
+    }, nullptr);
 
   // Send initialization before starting indexers, so we don't send a
   // status update too early.
@@ -418,6 +426,9 @@ void do_initialize(MessageHandler *m, InitializeParam &param, ReplyOnce &reply) 
       sys::fs::create_directories(g_config->cache.directory + '@' + escaped);
     }
 
+  // Load the interactive compiler while the main thread loads the compilation database.
+  if (g_config->index.staged)
+    pipeline::startPreviewWorkers(m->project, m->wfiles);
   idx::init();
   for (auto &[folder, _] : workspaceFolders)
     m->project->load(folder);
@@ -430,7 +441,13 @@ void do_initialize(MessageHandler *m, InitializeParam &param, ReplyOnce &reply) 
 
   LOG_S(INFO) << "start " << g_config->index.threads << " indexers";
   for (int i = 0; i < g_config->index.threads; i++)
-    spawnThread(indexer, new std::pair<MessageHandler *, int>{m, i});
+    spawnThread(indexer, new IndexerThread{m, IndexWorker::Background, i});
+  int interactive_threads = std::max(0, std::min(g_config->index.interactiveThreads, 4));
+  LOG_S(INFO) << "start " << interactive_threads << " reserved interactive indexers";
+  for (int i = 0; i < interactive_threads; i++)
+    spawnThread(indexer, new IndexerThread{m, IndexWorker::Interactive, i});
+  if (interactive_threads)
+    spawnThread(indexer, new IndexerThread{m, IndexWorker::Cache});
 
   LOG_S(INFO) << "dispatch initial index requests";
   m->project->index(m->wfiles, reply.id);

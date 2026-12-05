@@ -29,6 +29,7 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/Threading.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -38,6 +39,13 @@
 namespace ccls {
 namespace pipeline {
 void threadEnter();
+}
+
+void setBackgroundIndexerPriority() {
+#if LLVM_ENABLE_THREADS && !defined(__APPLE__)
+  // Background priority on macOS also throttles disk and network I/O.
+  llvm::set_thread_priority(llvm::ThreadPriority::Background);
+#endif
 }
 
 std::string normalizePath(llvm::StringRef path) {

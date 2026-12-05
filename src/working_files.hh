@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "lsp.hh"
+#include "syntax_preview.hh"
 #include "utils.hh"
 
 #include <mutex>
@@ -15,6 +15,20 @@ namespace ccls {
 struct WorkingFile {
   int64_t timestamp = 0;
   int version = 0;
+  uint64_t revision = 0;
+  // Published by workers and then owned by the LSP event thread. The event
+  // thread can advance a validated snapshot without copying its token tables.
+  std::shared_ptr<SyntaxPreview> preview, localPreview, scalarPreview, cursorHovers;
+  std::vector<std::pair<unsigned, unsigned>> lineComments;
+  uint64_t scalarAttempt = 0, headerIndexAttempt = 0;
+  bool headerInputsChanged = false;
+  int pendingDiagnostics = -1;
+  uint64_t typeAttempt = 0;
+  bool typesPending = false;
+  bool needsFreshTypes = false;
+  bool indexMatchesBuffer() const { return same_lines; }
+  bool hasIndexedLine(int line);
+  const PreviewToken *previewLocal(Position pos);
   std::string filename;
 
   std::string buffer_content;
@@ -53,6 +67,7 @@ struct WorkingFile {
   Position getCompletionPosition(Position pos, std::string *filter) const;
 
 private:
+  bool same_lines = false;
   // Compute index_to_buffer and buffer_to_index.
   void computeLineMapping();
 };
@@ -67,10 +82,15 @@ struct WorkingFiles {
     fn();
   }
 
+  void invalidateProjectPreviews(bool header = true);
   WorkingFile *onOpen(const TextDocumentItem &open);
   void onChange(const TextDocumentDidChangeParam &change);
-  void onClose(const std::string &close);
+  void onClose(const std::string &close, bool discard);
 
+  // Most recently opened or explicitly focused buffer on the LSP event thread.
+  std::string activeDocument;
+  uint64_t nextRevision = 0;
+  uint64_t projectRevision = 1;
   std::mutex mutex;
   std::unordered_map<std::string, std::unique_ptr<WorkingFile>> files;
 };

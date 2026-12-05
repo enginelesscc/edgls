@@ -261,6 +261,10 @@ struct Config {
     // If false, names of no linkage are not indexed in the background. They are
     // indexed after the files are opened.
     bool initialNoLinkage = false;
+    bool staged = false;
+    // Collect locals from incidental headers too. Explicitly opened headers
+    // always use full linkage information from their owning translation unit.
+    bool localSymbolsInHeaders = true;
 
     // Use the two options to exclude files that should not be indexed in the
     // background.
@@ -294,6 +298,12 @@ struct Config {
 
     // Number of indexer threads. If 0, 80% of cores are used.
     int threads = 0;
+
+    // Additional workers reserved for open-file and other interactive work.
+    int interactiveThreads = 1;
+
+    // Optional lighter first pass for open documents; diagnostics retain the
+    // normal template-instantiation mode.
 
     // Whether to reparse a file if write times of its dependencies have
     // changed. The file will always be reparsed if its own write time changes.
@@ -344,9 +354,9 @@ REFLECT_STRUCT(Config::Completion, caseSensitivity, detailedLabel, dropOldReques
 REFLECT_STRUCT(Config::Diagnostics, blacklist, onChange, onOpen, onSave, spellChecking, whitelist)
 REFLECT_STRUCT(Config::Highlight, largeFileSize, rainbow, blacklist, whitelist)
 REFLECT_STRUCT(Config::Index::Name, suppressUnwrittenScope);
-REFLECT_STRUCT(Config::Index, blacklist, comments, initialNoLinkage, initialBlacklist, initialWhitelist,
+REFLECT_STRUCT(Config::Index, blacklist, comments, initialNoLinkage, staged, localSymbolsInHeaders, initialBlacklist, initialWhitelist,
                maxInitializerLines, multiVersion, multiVersionBlacklist, multiVersionWhitelist, name, onChange,
-               parametersInDeclarations, threads, trackDependency, whitelist);
+               parametersInDeclarations, threads, interactiveThreads, trackDependency, whitelist);
 REFLECT_STRUCT(Config::Request, timeout);
 REFLECT_STRUCT(Config::Session, maxNum);
 REFLECT_STRUCT(Config::WorkspaceSymbol, caseSensitivity, maxNum, sort);

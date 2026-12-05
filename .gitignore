@@ -11,3 +11,10 @@
 !/meow/
 !/cmake/
 !/edg/
+!/.gitmodules
+!/scripts/
+!/tests/
+!/editors/
+/editors/vscode/node_modules/
+/editors/vscode/*.vsix
+__pycache__/

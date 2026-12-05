@@ -7,6 +7,7 @@
 #include "pipeline.hh"
 #include "project.hh"
 #include "query.hh"
+#include "sema_manager.hh"
 
 #include <rapidjson/document.h>
 #include <rapidjson/reader.h>
@@ -168,6 +169,7 @@ MessageHandler::MessageHandler() {
   bind("$ccls/navigate", &MessageHandler::ccls_navigate);
   bind("$ccls/reload", &MessageHandler::ccls_reload);
   bind("$ccls/vars", &MessageHandler::ccls_vars);
+  bind("$edg/activeDocument", &MessageHandler::edg_activeDocument);
   bind("callHierarchy/incomingCalls", &MessageHandler::callHierarchy_incomingCalls);
   bind("callHierarchy/outgoingCalls", &MessageHandler::callHierarchy_outgoingCalls);
   bind("exit", &MessageHandler::exit);
@@ -245,6 +247,60 @@ void MessageHandler::run(InMessage &msg) {
   }
 }
 
+void MessageHandler::requestFreshTypes(WorkingFile &wf) {
+  if (wf.needsFreshTypes && wf.typeAttempt == wfiles->projectRevision && !overdue) {
+    wf.needsFreshTypes = false;
+    wf.typesPending = true;
+    pipeline::scheduleTypes(wf.filename, true);
+  }
+}
+
+// Shared headers can be owned by a different TU that has not loaded yet.
+const PreviewDeclaration *MessageHandler::fallbackDeclaration(WorkingFile &wf, Position pos) {
+  if (!g_config->index.staged || overdue)
+    return nullptr;
+  if (wf.preview && wf.preview->projectRevision == wfiles->projectRevision) {
+    auto *token = wf.preview->at(pos);
+    return token && token->declaration >= 0 ? &wf.preview->declarations[token->declaration] : nullptr;
+  }
+  requestFreshTypes(wf);
+  if (wf.typeAttempt != wfiles->projectRevision) {
+    wf.typeAttempt = wfiles->projectRevision;
+    wf.typesPending = true;
+    pipeline::scheduleTypes(wf.filename);
+  }
+  if (wf.typesPending)
+    throw NotIndexed{wf.filename};
+  return nullptr;
+}
+
+WorkingFile *MessageHandler::previewForPosition(const TextDocumentPositionParam &param) {
+  if (!g_config->index.staged)
+    return nullptr;
+  auto path = param.textDocument.uri.getPath();
+  auto *wf = wfiles->getFile(path);
+  if (!wf || (!wf->headerInputsChanged && wf->hasIndexedLine(param.position.line)))
+    return nullptr;
+  if (wf->headerInputsChanged && wf->preview && wf->preview->projectRevision == wfiles->projectRevision) {
+    auto *token = wf->preview->at(param.position);
+    if (token && token->declaration >= 0) return wf;
+  }
+  // A client can request navigation in a background tab without a focus event.
+  if (lookupExtension(path).second && wf->typeAttempt != wfiles->projectRevision) {
+    wf->typeAttempt = wfiles->projectRevision;
+    wf->typesPending = true;
+    pipeline::scheduleTypes(path);
+  }
+  requestFreshTypes(*wf);
+  if (wf->previewLocal(param.position))
+    return wf;
+  if (wf->headerInputsChanged && fallbackDeclaration(*wf, param.position))
+    return wf;
+  if (g_config->index.onChange && !overdue)
+    throw NotIndexed{path};
+  return nullptr;
+}
+
 QueryFile *MessageHandler::findFile(const std::string &path, int *out_file_id) {
   QueryFile *ret = nullptr;
   auto it = db->name2file_id.find(lowerPathIfInsensitive(path));
@@ -271,9 +327,17 @@ std::pair<QueryFile *, WorkingFile *> MessageHandler::findOrFail(const std::stri
   }
   QueryFile *file = findFile(path, out_file_id);
   if (!file) {
+    // Requests for a visible document should move its existing open-file
+    // index request ahead of other interactive work, even for clients that
+    // do not send an explicit active-editor notification.
+    pipeline::indexActive(path);
+    manager->prioritizeDiag(path);
     if (!overdue)
       throw NotIndexed{path};
-    reply.error(ErrorCode::InvalidRequest, "not indexed");
+    // An index can still be pending, or unavailable for this document.  LSP
+    // permits a null result for these requests; treating this as a malformed
+    // request causes editors to show an error for every feature while indexing.
+    reply(JsonNull{});
     return {nullptr, nullptr};
   }
   return {file, wf};
@@ -289,7 +353,8 @@ void emitSkippedRanges(WorkingFile *wfile, QueryFile &file) {
 }
 
 static std::unordered_map<SymbolIdx, CclsSemanticHighlightSymbol> computeSemanticTokens(DB *db, WorkingFile *wfile,
-                                                                                        QueryFile &file) {
+                                                                                        QueryFile &file,
+                                                                                        const lsRange *viewport = nullptr) {
   static GroupMatch match(g_config->highlight.whitelist, g_config->highlight.blacklist);
   assert(file.def);
   // Group symbols together.
@@ -300,6 +365,14 @@ static std::unordered_map<SymbolIdx, CclsSemanticHighlightSymbol> computeSemanti
   for (auto [sym, refcnt] : file.symbol2refcnt) {
     if (refcnt <= 0)
       continue;
+    if (viewport) {
+      // Function name ranges may be shortened below. Drop entire lines here
+      // and check the final mapped columns before grouping the occurrence.
+      auto line = wfile->getBufferPosFromIndexPos(sym.range.start.line, nullptr, false);
+      if (!line || *line > viewport->end.line ||
+          (sym.range.start.line == sym.range.end.line && *line < viewport->start.line))
+        continue;
+    }
     std::string_view detailed_name;
     SymbolKind parent_kind = SymbolKind::Unknown;
     SymbolKind kind = SymbolKind::Unknown;
@@ -372,6 +445,8 @@ static std::unordered_map<SymbolIdx, CclsSemanticHighlightSymbol> computeSemanti
     }
 
     if (std::optional<lsRange> loc = getLsRange(wfile, sym.range)) {
+      if (viewport && !viewport->intersects(*loc))
+        continue;
       auto it = grouped_symbols.find(sym);
       if (it != grouped_symbols.end()) {
         it->second.lsOccurs.push_back({*loc, sym.role});
@@ -488,25 +563,32 @@ void MessageHandler::textDocument_semanticTokensFull(TextDocumentParam &param, R
 }
 
 void MessageHandler::textDocument_semanticTokensRange(SemanticTokensRangeParams &param, ReplyOnce &reply) {
-  int file_id;
-  auto [file, wf] = findOrFail(param.textDocument.uri.getPath(), reply, &file_id);
-  if (!wf)
-    return;
+  auto path = param.textDocument.uri.getPath();
+  WorkingFile *wf = wfiles->getFile(path);
+  QueryFile *file = findFile(path);
+  const SyntaxPreview *preview = wf && !wf->indexMatchesBuffer() ? wf->preview.get() : nullptr;
+  if (!preview) {
+    std::tie(file, wf) = findOrFail(path, reply);
+    if (!wf)
+      return;
+  }
 
-  auto grouped_symbols = computeSemanticTokens(db, wf, *file);
+  const bool full = param.range.start == Position{0, 0} && param.range.end == Position{UINT16_MAX, INT16_MAX};
+  decltype(computeSemanticTokens(db, wf, *file)) grouped_symbols;
+  if (file)
+    grouped_symbols = computeSemanticTokens(db, wf, *file, full ? nullptr : &param.range);
   std::vector<std::pair<Occur, CclsSemanticHighlightSymbol *>> scratch;
   for (auto &entry : grouped_symbols) {
     for (auto &occur : entry.second.lsOccurs)
-      scratch.emplace_back(occur, &entry.second);
+      if (!preview || wf->hasIndexedLine(occur.range.start.line))
+        scratch.emplace_back(occur, &entry.second);
     entry.second.lsOccurs.clear();
   }
   std::sort(scratch.begin(), scratch.end(), [](auto &l, auto &r) { return l.first.range < r.first.range; });
 
   SemanticTokensPartialResult result;
   int line = 0, column = 0;
-  for (auto &entry : scratch) {
-    lsRange &r = entry.first.range;
-    CclsSemanticHighlightSymbol &symbol = *entry.second;
+  auto emit = [&](lsRange r, int type, int modifiers) {
     if (r.start.line != line)
       column = 0;
     result.data.push_back(r.start.line - line);
@@ -515,6 +597,23 @@ void MessageHandler::textDocument_semanticTokensRange(SemanticTokensRangeParams 
     column = r.start.character;
     result.data.push_back(r.end.character - r.start.character);
 
+    result.data.push_back(type);
+    result.data.push_back(modifiers);
+  };
+  size_t next = 0;
+  auto emitPreviewBefore = [&](Position until) {
+    if (!preview)
+      return;
+    while (next < preview->tokens.size() && preview->tokens[next].range.start < until) {
+      const auto &t = preview->tokens[next++];
+      if ((full || param.range.includes(t.range)) && (!file || !wf->hasIndexedLine(t.range.start.line)))
+        emit(t.range, t.kind, 0);
+    }
+  };
+  for (auto &entry : scratch) {
+    const auto &r = entry.first.range;
+    emitPreviewBefore(r.start);
+    CclsSemanticHighlightSymbol &symbol = *entry.second;
     int tokenType = (int)symbol.kind, modifier = 0;
     if (tokenType == (int)SymbolKind::StaticMethod) {
       tokenType = (int)SymbolKind::Method;
@@ -550,10 +649,9 @@ void MessageHandler::textDocument_semanticTokensRange(SemanticTokensRangeParams 
     if (int rainbow = g_config->highlight.rainbow)
       modifier |= 1 << ((int)TokenModifier::Id0 + symbol.id % std::min(rainbow, 20));
 
-    result.data.push_back(tokenType);
-    result.data.push_back(modifier);
+    emit(r, tokenType, modifier);
   }
-
+  emitPreviewBefore(param.range.end);
   reply(result);
 }
 

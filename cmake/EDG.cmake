@@ -2,9 +2,11 @@
 # checkout. The front end is configured as a callable, multi-threaded library
 # whose back end is provided by edgls (src/edg/host.cc).
 
-set(EDG_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../edgcpp-compiler" CACHE PATH
+set(EDG_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party/compiler" CACHE PATH
     "Path to an EDG front end checkout")
-if(APPLE)
+if(MSVC)
+  set(edg_default_conf "windows-msvc-release")
+elseif(APPLE)
   set(edg_default_conf "macos-arm-clang-release")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   set(edg_default_conf "linux-clang-release")
@@ -20,30 +22,14 @@ endif()
 message(STATUS "Using EDG front end from ${EDG_SOURCE_DIR}")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(PATCH_EXECUTABLE patch REQUIRED)
 
 set(EDG_BUILD_DIR "${CMAKE_BINARY_DIR}/edg")
-set(EDG_PATCHED_SRC "${EDG_BUILD_DIR}/src")
+set(EDG_FRONTEND_SRC "${EDG_SOURCE_DIR}/src")
 set(EDG_INCLUDE_OUT "${EDG_BUILD_DIR}/include")
 file(MAKE_DIRECTORY "${EDG_INCLUDE_OUT}")
-
-# Copy the front end sources and apply edgls's hooks. Redone whenever the
-# patches or the copied files change.
-file(GLOB EDG_PATCHES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../edg/patches/*.patch")
-list(SORT EDG_PATCHES)
-file(GLOB EDG_ORIG_FILES "${EDG_SOURCE_DIR}/src/*.c" "${EDG_SOURCE_DIR}/src/*.h"
-     "${EDG_SOURCE_DIR}/src/*.txt" "${EDG_SOURCE_DIR}/src/*.cpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${EDG_PATCHES} ${EDG_ORIG_FILES})
-file(REMOVE_RECURSE "${EDG_PATCHED_SRC}")
-file(COPY ${EDG_ORIG_FILES} DESTINATION "${EDG_PATCHED_SRC}")
-foreach(p ${EDG_PATCHES})
-  execute_process(COMMAND "${PATCH_EXECUTABLE}" -s -p1 -i "${p}"
-                  WORKING_DIRECTORY "${EDG_BUILD_DIR}"
-                  RESULT_VARIABLE rc)
-  if(NOT rc EQUAL 0)
-    message(FATAL_ERROR "Failed to apply ${p} to the EDG sources")
-  endif()
-endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${EDG_SOURCE_DIR}/cmake/macro-conf/${EDG_MACRO_CONF}/base.cmakedef"
+  "${EDG_SOURCE_DIR}/cmake/macro-conf/${EDG_MACRO_CONF}/cpfe.cmakedef")
 
 # Macro configuration: cmake_defines.h comes from the base configuration and
 # the compile definitions from the cpfe configuration, with the back end
@@ -55,6 +41,22 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${EDG_CMAKEDEF}" "${EDG_MACRO_R
                 OUTPUT_VARIABLE edg_defines RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "edg-cmakedef failed for ${EDG_MACRO_CONF}/base")
+endif()
+if(WIN32)
+  execute_process(COMMAND "${Python3_EXECUTABLE}" "${EDG_CMAKEDEF}" "${EDG_MACRO_ROOT}"
+                          "${EDG_MACRO_ROOT}/support/target/win32/base.cmakedef" print-defines
+                  OUTPUT_VARIABLE edg_win32_defines RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "edg-cmakedef failed for win32 target")
+  endif()
+  # EDG's host-based default checks GCC/Clang's __i386/__x86_64 macros,
+  # which MSVC does not define. This Windows server supports x86/x64 targets,
+  # so enable the corresponding GNU extended-asm register names explicitly.
+  string(APPEND edg_defines "\n#undef GNU_EXTENSIONS_ALLOWED\n#define GNU_EXTENSIONS_ALLOWED 1\n#undef GNU_X86_ASM_EXTENSIONS_ALLOWED\n#define GNU_X86_ASM_EXTENSIONS_ALLOWED 1\n#undef DEFAULT_USE_PREDEFINED_MACRO_FILE\n#define DEFAULT_USE_PREDEFINED_MACRO_FILE 1\n#define TARGET_CONFIGURATION_1 win32\n${edg_win32_defines}")
+  # The Windows target's default ties this to the C++-generating back end.
+  # edgls performs source analysis without IL lowering, so it can use EDG's
+  # Microsoft pointer-to-member sizing for both its default x64 and x86 targets.
+  string(APPEND edg_defines "\n#undef TARG_MICROSOFT_PTR_TO_MEMBER_SIZING\n#define TARG_MICROSOFT_PTR_TO_MEMBER_SIZING 1\n#undef TARG_MICROSOFT_PTR_TO_MEMBER_SIZING_win32\n#define TARG_MICROSOFT_PTR_TO_MEMBER_SIZING_win32 1\n")
 endif()
 file(WRITE "${EDG_INCLUDE_OUT}/cmake_defines.h.tmp" "${edg_defines}\n")
 file(COPY_FILE "${EDG_INCLUDE_OUT}/cmake_defines.h.tmp" "${EDG_INCLUDE_OUT}/cmake_defines.h" ONLY_IF_DIFFERENT)
@@ -96,7 +98,7 @@ add_executable(edg_mk_errinfo "${EDG_SOURCE_DIR}/util/mk_errinfo.c")
 set_source_files_properties("${EDG_SOURCE_DIR}/util/mk_errinfo.c" PROPERTIES LANGUAGE CXX)
 set_target_properties(edg_mk_errinfo PROPERTIES CXX_STANDARD 14)
 target_include_directories(edg_mk_errinfo PRIVATE "${EDG_SOURCE_DIR}/src")
-set(EDG_TXT_FILES "${EDG_PATCHED_SRC}/error_msg.txt" "${EDG_PATCHED_SRC}/error_tag.txt")
+set(EDG_TXT_FILES "${EDG_FRONTEND_SRC}/error_msg.txt" "${EDG_FRONTEND_SRC}/error_tag.txt")
 set(EDG_ERR_H_FILES "${EDG_INCLUDE_OUT}/err_codes.h" "${EDG_INCLUDE_OUT}/err_data.h")
 add_custom_command(OUTPUT ${EDG_ERR_H_FILES}
                    COMMAND edg_mk_errinfo ${EDG_TXT_FILES} ${EDG_ERR_H_FILES}
@@ -118,11 +120,11 @@ set(EDG_CORE_SOURCES
 foreach(f ifc_map_functions.c ifc_map_functions_acc.c ifc_map_functions_dbg.c
           ifc_map_functions_mut.c ifc_map_functions_val.c ifc_modules_read.c
           ifc_modules_templ.c ifc_modules_write.c unicode_name_fsm.c)
-  if(EXISTS "${EDG_PATCHED_SRC}/${f}")
+  if(EXISTS "${EDG_FRONTEND_SRC}/${f}")
     list(APPEND EDG_CORE_SOURCES ${f})
   endif()
 endforeach()
-list(TRANSFORM EDG_CORE_SOURCES PREPEND "${EDG_PATCHED_SRC}/")
+list(TRANSFORM EDG_CORE_SOURCES PREPEND "${EDG_FRONTEND_SRC}/")
 set_source_files_properties(${EDG_CORE_SOURCES} PROPERTIES LANGUAGE CXX)
 
 add_library(edgfe STATIC ${EDG_CORE_SOURCES})
@@ -130,8 +132,13 @@ add_dependencies(edgfe edg_error_info)
 # The front end's globals are thread_local. Keep the TLS model cheap.
 set_target_properties(edgfe PROPERTIES CXX_STANDARD 14 CXX_EXTENSIONS OFF
                                        POSITION_INDEPENDENT_CODE OFF)
-target_compile_definitions(edgfe PUBLIC ${EDG_DEFINITIONS})
-target_include_directories(edgfe PUBLIC "${EDG_PATCHED_SRC}" "${EDG_INCLUDE_OUT}")
+target_compile_definitions(edgfe PRIVATE EDGLS_FRONT_END=1 PUBLIC ${EDG_DEFINITIONS})
+target_include_directories(edgfe PUBLIC "${EDG_FRONTEND_SRC}" "${EDG_INCLUDE_OUT}")
+if(MSVC)
+  add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/softfloat/build/Win64-MSVC" "${EDG_BUILD_DIR}/softfloat")
+  target_link_libraries(edgfe PUBLIC softfloat)
+  target_compile_definitions(edgfe PUBLIC "THREAD_LOCAL=__declspec(thread)")
+endif()
 if(NOT MSVC)
   # edgfe is linked into an executable, where the cheapest TLS model applies.
   target_compile_options(edgfe PRIVATE -w -fno-exceptions -fno-rtti -ftls-model=local-exec)
@@ -139,6 +146,13 @@ endif()
 
 # A predefined macro file for the host compilers, used as the default EDG_BASE.
 set(EDG_DEFAULT_BASE "${EDG_BUILD_DIR}/base")
+file(MAKE_DIRECTORY "${EDG_DEFAULT_BASE}/lib")
+if(WIN32)
+  file(MAKE_DIRECTORY "${EDG_DEFAULT_BASE}/lib_win32")
+  if(NOT EXISTS "${EDG_DEFAULT_BASE}/lib_win32/predefined_macros.txt")
+    file(WRITE "${EDG_DEFAULT_BASE}/lib_win32/predefined_macros.txt" "")
+  endif()
+endif()
 if(NOT EXISTS "${EDG_DEFAULT_BASE}/lib/predefined_macros.txt")
   # GNU and clang emulation entries use distinct mode tags, so the outputs of
   # the two runs can be concatenated.
@@ -165,6 +179,9 @@ if(NOT EXISTS "${EDG_DEFAULT_BASE}/lib/predefined_macros.txt")
   endforeach()
   if(predef STREQUAL "")
     message(WARNING "make_predef_macro_table failed; set edg.base at run time")
+    if(WIN32)
+      file(WRITE "${EDG_DEFAULT_BASE}/lib/predefined_macros.txt" "")
+    endif()
   else()
     file(WRITE "${EDG_DEFAULT_BASE}/lib/predefined_macros.txt" "${predef}")
   endif()

@@ -35,6 +35,14 @@ REFLECT_STRUCT(DocumentHighlight, range, kind, role);
 } // namespace
 
 void MessageHandler::textDocument_documentHighlight(TextDocumentPositionParam &param, ReplyOnce &reply) {
+  if (auto *open = previewForPosition(param)) {
+    int local = open->preview->at(param.position)->declaration;
+    std::vector<DocumentHighlight> result;
+    for (const auto &token : open->preview->tokens)
+      if (token.declaration == local)
+        result.push_back({token.range});
+    return reply(result);
+  }
   int file_id;
   auto [file, wf] = findOrFail(param.textDocument.uri.getPath(), reply, &file_id);
   if (!wf)
@@ -213,7 +221,7 @@ void MessageHandler::textDocument_switchSourceHeader(TextDocumentIdentifier &par
   WorkingFile *wf;
   std::tie(file, wf) = findOrFail(param.uri.getPath(), reply);
   if (!wf)
-    return reply(JsonNull{});
+    return;
   int file_id = file->id;
 
   DocumentUri result;

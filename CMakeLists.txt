@@ -70,10 +70,56 @@ endif()
 ### Libraries
 
 find_package(LLVM REQUIRED CONFIG)
+if(MSVC AND CMAKE_MSVC_RUNTIME_LIBRARY)
+  set_property(TARGET edgls PROPERTY MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+endif()
 message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION} from ${LLVM_DIR}")
 
 include(cmake/EDG.cmake)
 target_link_libraries(edgls PRIVATE edgfe)
+
+# Optional source-only parsing for interactive documents, loaded on first use.
+find_path(EDGLS_CLANG_C_INCLUDE clang-c/Index.h HINTS ${LLVM_INCLUDE_DIRS})
+if(WIN32)
+  find_file(EDGLS_SYNTAX_LIBRARY libclang.dll HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_INSTALL_PREFIX}/bin")
+else()
+  find_library(EDGLS_SYNTAX_LIBRARY clang HINTS ${LLVM_LIBRARY_DIRS})
+endif()
+if(EDGLS_CLANG_C_INCLUDE AND EDGLS_SYNTAX_LIBRARY)
+  target_include_directories(edgls SYSTEM PRIVATE "${EDGLS_CLANG_C_INCLUDE}")
+  target_compile_definitions(edgls PRIVATE EDGLS_SYNTAX_LIBRARY="${EDGLS_SYNTAX_LIBRARY}")
+endif()
+
+# The optional focused hover pass needs the project preprocessor so that it sees
+# the same active tokens, macro expansions and forced includes as the compiler.
+if(EDGLS_CLANG_C_INCLUDE AND EDGLS_SYNTAX_LIBRARY)
+  # clangTooling imports the matching LLVM libraries from this same SDK.
+  option(EDGLS_CLANG_HOVER "Build the focused Clang preprocessor with the full compiler SDK" ON)
+  if(EDGLS_CLANG_HOVER)
+    # A compiler install can contain old headers/libraries alongside newer
+    # tools. The PCH format is private to the producing compiler.
+    find_program(EDGLS_SDK_CLANG NAMES clang HINTS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
+    if(EDGLS_SDK_CLANG)
+      execute_process(COMMAND "${EDGLS_SDK_CLANG}" -dumpversion OUTPUT_VARIABLE _driver_version
+                      OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    if(NOT EDGLS_SDK_CLANG OR _driver_version VERSION_EQUAL LLVM_PACKAGE_VERSION)
+      find_package(Clang CONFIG QUIET HINTS "${LLVM_DIR}/../clang" NO_DEFAULT_PATH)
+    else()
+      message(STATUS "Focused preprocessor disabled: Clang ${_driver_version} and LLVM ${LLVM_PACKAGE_VERSION} differ")
+    endif()
+  endif()
+  if(TARGET clangTooling AND EDGLS_CLANG_HOVER)
+    target_sources(edgls PRIVATE src/hover_preprocessor.cc)
+    target_link_libraries(edgls PRIVATE clangTooling)
+    target_compile_definitions(edgls PRIVATE EDGLS_HOVER_PREPROCESSOR)
+  endif()
+endif()
+
+option(EDGLS_REQUIRE_FOCUSED_HOVER "Fail configuration if the matching Clang SDK is unavailable" OFF)
+if(EDGLS_REQUIRE_FOCUSED_HOVER AND NOT (EDGLS_CLANG_C_INCLUDE AND EDGLS_SYNTAX_LIBRARY AND EDGLS_CLANG_HOVER AND TARGET clangTooling))
+  message(FATAL_ERROR "Focused hover requires matching LLVM and Clang development packages and libclang.")
+endif()
 
 if(LLVM_LINK_LLVM_DYLIB)
   target_link_libraries(edgls PRIVATE LLVM)
@@ -155,10 +201,11 @@ install(TARGETS edgls RUNTIME DESTINATION bin)
 
 ### Sources
 
-target_sources(edgls PRIVATE third_party/siphash.cc)
+target_sources(edgls PRIVATE third_party/siphash.cc third_party/lz4/lib/lz4.c third_party/lz4/lib/xxhash.c)
 
 target_sources(edgls PRIVATE
   src/config.cc
+  src/cache_compression.cc
   src/edg/edg.cc
   src/edg_args.cc
   src/filesystem.cc
@@ -167,6 +214,7 @@ target_sources(edgls PRIVATE
   src/indexer.cc
   src/log.cc
   src/lsp.cc
+  src/syntax_preview.cc
   src/message_handler.cc
   src/pipeline.cc
   src/platform_posix.cc

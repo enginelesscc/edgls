@@ -26,6 +26,17 @@ void MessageHandler::textDocument_declaration(TextDocumentPositionParam &param, 
 }
 
 void MessageHandler::textDocument_definition(TextDocumentPositionParam &param, ReplyOnce &reply) {
+  if (auto *open = previewForPosition(param)) {
+    const auto *token = open->preview->at(param.position);
+    const auto &decl = open->preview->declarations[token->declaration];
+    if (!open->preview->projectRevision || !decl.definitionUri.empty()) {
+      auto uri = open->preview->projectRevision ? decl.definitionUri : param.textDocument.uri.raw_uri;
+      std::vector<LocationLink> result{{uri, decl.range, decl.range}};
+      return reply.replyLocationLink(result);
+    }
+    if (!overdue)
+      throw NotIndexed{open->filename};
+  }
   int file_id;
   auto [file, wf] = findOrFail(param.textDocument.uri.getPath(), reply, &file_id);
   if (!wf)
@@ -78,6 +89,11 @@ void MessageHandler::textDocument_definition(TextDocumentPositionParam &param, R
         break;
       }
     }
+    if (!range)
+      if (auto *decl = fallbackDeclaration(*wf, ls_pos); decl && !decl->definitionUri.empty()) {
+        result.push_back({decl->definitionUri, decl->range, decl->range});
+        return reply.replyLocationLink(result);
+      }
     // Find the best match of the identifier at point.
     if (!range) {
       Position position = param.position;
@@ -138,6 +154,18 @@ void MessageHandler::textDocument_definition(TextDocumentPositionParam &param, R
 }
 
 void MessageHandler::textDocument_typeDefinition(TextDocumentPositionParam &param, ReplyOnce &reply) {
+  if (auto *open = previewForPosition(param)) {
+    const auto *token = open->preview->at(param.position);
+    if (const auto &location = open->preview->declarations[token->declaration].typeDefinition) {
+      std::vector<LocationLink> result{{location->uri.raw_uri, location->range, location->range}};
+      return reply.replyLocationLink(result);
+    }
+  }
+  if (g_config->index.staged && g_config->index.onChange && !overdue) {
+    auto path = param.textDocument.uri.getPath();
+    if (auto *wf = wfiles->getFile(path); wf && !wf->hasIndexedLine(param.position.line))
+      throw NotIndexed{path};
+  }
   auto [file, wf] = findOrFail(param.textDocument.uri.getPath(), reply);
   if (!file)
     return;
@@ -174,6 +202,11 @@ void MessageHandler::textDocument_typeDefinition(TextDocumentPositionParam &para
     }
   }
 
+  if (result.empty() && wf)
+    if (auto *decl = fallbackDeclaration(*wf, param.position); decl && decl->typeDefinition) {
+      auto &target = *decl->typeDefinition;
+      result.push_back({target.uri.raw_uri, target.range, target.range});
+    }
   reply.replyLocationLink(result);
 }
 } // namespace ccls

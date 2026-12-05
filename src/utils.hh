@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <memory>
 
 #include <optional>
 #include <string_view>
@@ -56,6 +57,9 @@ std::string realPath(const std::string &path);
 bool normalizeFolder(std::string &path);
 
 std::optional<int64_t> lastWriteTime(const std::string &path);
+// Immutable open-input snapshots. Reuse bytes only while file identity, size and write time match.
+void invalidateSharedFileContent(const std::string &filename);
+std::shared_ptr<const std::string> sharedFileContent(const std::string &filename);
 std::optional<std::string> readContent(const std::string &filename);
 void writeToFile(const std::string &filename, const std::string &content);
 

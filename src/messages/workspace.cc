@@ -23,6 +23,8 @@ namespace ccls {
 REFLECT_STRUCT(SymbolInformation, name, kind, location, containerName);
 
 void MessageHandler::workspace_didChangeConfiguration(EmptyParam &) {
+  if (g_config->index.staged)
+    wfiles->withLock([&] { wfiles->invalidateProjectPreviews(); });
   for (auto &[folder, _] : g_config->workspaceFolders)
     project->load(folder);
   project->index(wfiles, RequestId());
@@ -33,13 +35,16 @@ void MessageHandler::workspace_didChangeConfiguration(EmptyParam &) {
 void MessageHandler::workspace_didChangeWatchedFiles(DidChangeWatchedFilesParam &param) {
   for (auto &event : param.changes) {
     std::string path = event.uri.getPath();
+    invalidateSharedFileContent(path);
     if ((g_config->cache.directory.size() && StringRef(path).startswith(g_config->cache.directory)) ||
         lookupExtension(path).first == LanguageId::Unknown)
-      return;
+      continue;
     for (std::string cur = path; cur.size(); cur = sys::path::parent_path(cur))
       if (cur[0] == '.')
         return;
 
+    if (g_config->index.staged)
+      wfiles->withLock([&] { wfiles->invalidateProjectPreviews(); });
     switch (event.type) {
     case FileChangeType::Created:
     case FileChangeType::Changed: {
@@ -62,6 +67,8 @@ void MessageHandler::workspace_didChangeWatchedFiles(DidChangeWatchedFilesParam 
 }
 
 void MessageHandler::workspace_didChangeWorkspaceFolders(DidChangeWorkspaceFoldersParam &param) {
+  if (g_config->index.staged)
+    wfiles->withLock([&] { wfiles->invalidateProjectPreviews(); });
   for (const WorkspaceFolder &wf : param.event.removed) {
     std::string root = wf.uri.getPath();
     ensureEndsInSlash(root);

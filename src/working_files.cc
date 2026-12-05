@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "working_files.hh"
+#include "project.hh"
 
+#include "config.hh"
 #include "log.hh"
 #include "position.hh"
 
@@ -18,18 +20,16 @@ using namespace llvm;
 
 namespace ccls {
 Position getPositionForOffset(const std::string &content, int offset) {
-  if (offset >= content.size())
-    offset = (int)content.size() - 1;
-
-  int line = 0, col = 0;
-  int i = 0;
-  for (; i < offset; i++) {
-    if (content[i] == '\n')
-      line++, col = 0;
-    else
-      col++;
+  Position pos{};
+  for (int i = 0; i < offset && size_t(i) < content.size(); ++i) {
+    auto c = static_cast<unsigned char>(content[i]);
+    if (c == '\n') {
+      ++pos.line;
+      pos.character = 0;
+    } else if ((c & 0xc0) != 0x80)
+      pos.character += c >= 0xf0 ? 2 : 1;
   }
-  return {line, col};
+  return pos;
 }
 
 namespace {
@@ -207,6 +207,7 @@ WorkingFile::WorkingFile(const std::string &filename, const std::string &buffer_
 
 void WorkingFile::setIndexContent(const std::string &index_content) {
   index_lines = toLines(index_content);
+  same_lines = index_lines == buffer_lines;
 
   index_to_buffer.clear();
   buffer_to_index.clear();
@@ -214,6 +215,7 @@ void WorkingFile::setIndexContent(const std::string &index_content) {
 
 void WorkingFile::onBufferContentUpdated() {
   buffer_lines = toLines(buffer_content);
+  same_lines = index_lines == buffer_lines;
 
   index_to_buffer.clear();
   buffer_to_index.clear();
@@ -300,13 +302,15 @@ void WorkingFile::computeLineMapping() {
 }
 
 std::optional<int> WorkingFile::getBufferPosFromIndexPos(int line, int *column, bool is_end) {
-  if (line == (int)index_lines.size() && !*column)
-    return buffer_content.size();
+  if (line == (int)index_lines.size() && (!column || !*column))
+    return (int)buffer_lines.size();
   if (line < 0 || line >= (int)index_lines.size()) {
     LOG_S(WARNING) << "bad index_line (got " << line << ", expected [0, " << index_lines.size() << ")) in " << filename;
     return std::nullopt;
   }
 
+  if (same_lines)
+    return line;
   if (index_to_buffer.empty())
     computeLineMapping();
   return findMatchingLine(index_lines, index_to_buffer, line, column, buffer_lines, is_end);
@@ -316,6 +320,8 @@ std::optional<int> WorkingFile::getIndexPosFromBufferPos(int line, int *column, 
   if (line < 0 || line >= (int)buffer_lines.size())
     return std::nullopt;
 
+  if (same_lines)
+    return line;
   if (buffer_to_index.empty())
     computeLineMapping();
   return findMatchingLine(buffer_lines, buffer_to_index, line, column, index_lines, is_end);
@@ -346,23 +352,138 @@ std::string WorkingFiles::getContent(const std::string &path) {
   return it != files.end() ? it->second->buffer_content : "";
 }
 
+bool WorkingFile::hasIndexedLine(int line) {
+  if (line < 0 || size_t(line) >= buffer_lines.size())
+    return false;
+  if (same_lines)
+    return true;
+  if (index_lines.empty())
+    return false;
+  if (buffer_to_index.empty())
+    computeLineMapping();
+  int mapped = buffer_to_index[line];
+  return mapped >= 0 && buffer_lines[line] == index_lines[mapped];
+}
+
+const PreviewToken *WorkingFile::previewLocal(Position pos) {
+  if (preview && !hasIndexedLine(pos.line))
+    if (const auto *token = preview->at(pos); token && token->declaration >= 0)
+      return token;
+  return nullptr;
+}
+
+// Call from the event loop with mutex held. A different open buffer can
+// change a declaration imported by the active document.
+void WorkingFiles::invalidateProjectPreviews(bool header) {
+  ++projectRevision;
+  for (auto &[path, wf] : files) {
+    wf->headerInputsChanged |= header;
+    wf->scalarPreview.reset();
+    if (wf->preview && wf->preview->projectRevision)
+      wf->preview = wf->localPreview;
+  }
+}
+
 WorkingFile *WorkingFiles::onOpen(const TextDocumentItem &open) {
   std::lock_guard lock(mutex);
 
   std::string path = open.uri.getPath();
   std::string content = open.text;
 
+  if (g_config->index.staged) {
+    auto *previous = getFileUnlocked(path);
+    auto disk = sharedFileContent(path);
+    if ((previous && previous->buffer_content != content) || !disk || *disk != content)
+      invalidateProjectPreviews(lookupExtension(path).second);
+  }
   auto &wf = files[path];
   if (wf) {
-    wf->version = open.version;
     wf->buffer_content = content;
     wf->onBufferContentUpdated();
   } else {
     wf = std::make_unique<WorkingFile>(path, content);
   }
+  wf->version = open.version;
+  wf->revision = ++nextRevision;
+  wf->preview.reset();
+  wf->localPreview.reset();
+  wf->lineComments.clear();
+  if (g_config->index.staged)
+    for (auto &[name, other] : files)
+      if (other.get() != wf.get() && lookupExtension(name).second) {
+        auto bytes = sharedFileContent(name);
+        if (!bytes || *bytes != other->buffer_content) wf->headerInputsChanged = true;
+      }
   return wf.get();
 }
 
+// Editing ordinary comment text cannot change the preprocessor token stream.
+struct CommentChange {
+  size_t offset;
+  int64_t delta;
+};
+
+static std::optional<CommentChange> commentEdit(std::vector<std::pair<unsigned, unsigned>> &comments,
+                                                llvm::StringRef oldText, llvm::StringRef newText) {
+  size_t start = 0;
+  while (start < oldText.size() && start < newText.size() && oldText[start] == newText[start]) ++start;
+  if (start == oldText.size() && start == newText.size()) return CommentChange{start, 0};
+  size_t oldEnd = oldText.size(), newEnd = newText.size();
+  while (oldEnd > start && newEnd > start && oldText[oldEnd-1] == newText[newEnd-1]) { --oldEnd; --newEnd; }
+  for (auto [begin, end] : comments) {
+    if (start <= begin + 2 || start > end || oldEnd > end) continue;
+    // Keep newlines, line splices, trigraphs and extension comment delimiters
+    // out of the replacement, including combinations across its boundaries.
+    auto slice = newText.slice(start, newEnd);
+    if (slice.find_first_not_of(" ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,-_") !=
+        llvm::StringRef::npos)
+      return {};
+    const auto delta = int64_t(newText.size()) - int64_t(oldText.size());
+    for (auto &span : comments) {
+      if (span.first > start) span.first = static_cast<unsigned>(span.first + delta);
+      if (span.second >= start) span.second = static_cast<unsigned>(span.second + delta);
+    }
+    return CommentChange{start, delta};
+  }
+  return {};
+}
+
+// All expansions of this header macro were observed by the project compiler.
+// Replay only when a single replacement keyword changed and every expansion
+// was a direct builtin conversion. Any other input change expires the trace.
+static bool replayScalarEdit(ScalarAnalysis &facts, const std::string &path, llvm::StringRef before,
+                             llvm::StringRef after, bool &unchanged) {
+  for (const auto &macro : facts.macros) {
+    if (lowerPathIfInsensitive(macro.file) != lowerPathIfInsensitive(path) ||
+        macro.offset > before.size() || macro.offset > after.size() ||
+        !before.substr(macro.offset).starts_with(macro.replacement) ||
+        before.take_front(macro.offset) != after.take_front(macro.offset))
+      continue;
+    auto suffix = before.drop_front(macro.offset + macro.replacement.size());
+    auto word = after.drop_front(macro.offset);
+    if (!word.consume_back(suffix) || word.empty())
+      continue;
+    if (word != "bool" && word != "char" && word != "short" && word != "int" && word != "long" &&
+        word != "float" && word != "double")
+      continue;
+    unchanged = macro.declarations.empty();
+    const unsigned changedOffset = macro.offset;
+    const auto oldLength = macro.replacement.size();
+    for (auto &proof : facts.macros) {
+      if (lowerPathIfInsensitive(proof.file) != lowerPathIfInsensitive(path)) continue;
+      if (proof.offset == changedOffset) {
+        proof.replacement = word.str();
+        for (auto site : proof.declarations) {
+          auto &type = facts.types.at(site);
+          type = (llvm::StringRef(type).starts_with("const ") ? "const " : "") + word.str();
+        }
+      } else if (proof.offset > changedOffset)
+        proof.offset = static_cast<unsigned>(proof.offset - oldLength + word.size());
+    }
+    return true;
+  }
+  return false;
+}
 void WorkingFiles::onChange(const TextDocumentDidChangeParam &change) {
   std::lock_guard lock(mutex);
 
@@ -375,6 +496,14 @@ void WorkingFiles::onChange(const TextDocumentDidChangeParam &change) {
 
   file->timestamp =
       chrono::duration_cast<chrono::seconds>(chrono::high_resolution_clock::now().time_since_epoch()).count();
+
+  const bool header = lookupExtension(path).second;
+  std::string previous;
+  if (g_config->index.staged && header)
+    previous = file->buffer_content;
+  file->revision = ++nextRevision;
+  file->preview.reset();
+  file->localPreview.reset();
 
   // version: number | null
   if (change.textDocument.version)
@@ -396,28 +525,65 @@ void WorkingFiles::onChange(const TextDocumentDidChangeParam &change) {
       file->onBufferContentUpdated();
     }
   }
+  if (g_config->index.staged) {
+    auto trivia = header ? commentEdit(file->lineComments, previous, file->buffer_content) : std::nullopt;
+    if (!trivia) file->lineComments.clear();
+    auto oldGeneration = projectRevision++;
+    for (auto &[name, open] : files) {
+      bool otherHeader = header && open.get() != file;
+      bool unchanged = otherHeader && trivia.has_value();
+      auto &scalar = open->scalarPreview;
+      if (otherHeader && scalar && scalar->projectRevision == oldGeneration) {
+        if (trivia) {
+          for (auto &proof : scalar->scalars.macros)
+            if (proof.offset > trivia->offset && lowerPathIfInsensitive(proof.file) == lowerPathIfInsensitive(path))
+              proof.offset = static_cast<unsigned>(proof.offset + trivia->delta);
+          scalar->projectRevision = projectRevision;
+        } else if (replayScalarEdit(scalar->scalars, path, previous, file->buffer_content, unchanged)) {
+          scalar->projectRevision = projectRevision;
+        }
+      }
+      if (scalar && scalar->projectRevision == projectRevision)
+        open->scalarAttempt = projectRevision;
+      else
+        scalar.reset();
+      if (open->preview && open->preview->projectRevision) {
+        if (unchanged && open->preview->projectRevision == oldGeneration)
+          open->preview->projectRevision = projectRevision;
+        else
+          open->preview = open->localPreview;
+      }
+      if (open->cursorHovers) {
+        if (unchanged && open->cursorHovers->projectRevision == oldGeneration)
+          open->cursorHovers->projectRevision = projectRevision;
+        else
+          open->cursorHovers.reset();
+      }
+      open->headerInputsChanged |= header && !unchanged;
+    }
+  }
 }
 
-void WorkingFiles::onClose(const std::string &path) {
+void WorkingFiles::onClose(const std::string &path, bool discard) {
   std::lock_guard lock(mutex);
   files.erase(path);
+  if (discard && g_config->index.staged)
+    invalidateProjectPreviews(lookupExtension(path).second);
 }
 
-// VSCode (UTF-16) disagrees with Emacs lsp-mode (UTF-8) on how to represent
-// text documents.
-// We use a UTF-8 iterator to approximate UTF-16 in the specification (weird).
-// This is good enough and fails only for UTF-16 surrogate pairs.
+// LSP character offsets are UTF-16 code units; the compiler's are UTF-8 bytes.
 int getOffsetForPosition(Position pos, std::string_view content) {
   size_t i = 0;
-  for (; pos.line > 0 && i < content.size(); i++)
-    if (content[i] == '\n')
-      pos.line--;
-  for (; pos.character > 0 && i < content.size() && content[i] != '\n'; pos.character--)
-    if (uint8_t(content[i++]) >= 128) {
-      // Skip 0b10xxxxxx
-      while (i < content.size() && uint8_t(content[i]) >= 128 && uint8_t(content[i]) < 192)
-        i++;
-    }
+  while (pos.line > 0 && i < content.size())
+    if (content[i++] == '\n') --pos.line;
+  while (pos.character > 0 && i < content.size() && content[i] != '\n') {
+    unsigned char c = content[i];
+    int width = c >= 0xf0 ? 2 : 1;
+    if (pos.character < width) break;
+    pos.character -= width;
+    ++i;
+    while (i < content.size() && (static_cast<unsigned char>(content[i]) & 0xc0) == 0x80) ++i;
+  }
   return int(i);
 }
 

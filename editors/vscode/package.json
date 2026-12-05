@@ -1,0 +1,80 @@
+{
+  "name": "edg-language-client",
+  "displayName": "EDG Language Client",
+  "description": "Local VS Code client for the experimental EDG language server.",
+  "version": "0.0.4",
+  "publisher": "local-edg",
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "onLanguage:cuda-cpp"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "configuration": {
+      "title": "EDG Language Server",
+      "properties": {
+        "edg.enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "edg.command": {
+          "type": "string",
+          "default": "edgls"
+        },
+        "edg.compilationDatabaseDirectory": {
+          "type": "string",
+          "default": "build"
+        },
+        "edg.cacheDirectory": {
+          "type": "string",
+          "default": ".edgls-cache"
+        },
+        "edg.indexThreads": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1
+        },
+        "edg.interactiveIndexThreads": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 0,
+          "maximum": 4
+        },
+        "edg.requestTimeout": {
+          "type": "integer",
+          "default": 90000,
+          "minimum": 100
+        },
+        "edg.initialIndexWhitelist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "scripts": {
+    "package": "python package.py"
+  },
+  "overrides": {
+    "brace-expansion": "2.0.2",
+    "semver": "7.7.3"
+  }
+}
