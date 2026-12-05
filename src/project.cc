@@ -618,7 +618,7 @@ Project::Entry Project::findEntry(const std::string &path, bool can_redirect, bo
   return ret;
 }
 
-void Project::index(WorkingFiles *wfiles, const RequestId &id) {
+void Project::index(WorkingFiles *wfiles) {
   auto &gi = g_config->index;
   GroupMatch match(gi.whitelist, gi.blacklist), match_i(gi.initialWhitelist, gi.initialBlacklist);
   std::vector<const char *> args, prepend_args, extra_args;
@@ -638,7 +638,7 @@ void Project::index(WorkingFiles *wfiles, const RequestId &id) {
           args.insert(args.end(), extra_args.begin(), extra_args.end());
           args.push_back(intern("-working-directory=" + entry.directory));
           args.insert(args.begin() + 1, prepend_args.begin(), prepend_args.end());
-          pipeline::index(entry.filename, args, interactive ? IndexMode::Normal : IndexMode::Background, false, id);
+          pipeline::index(entry.filename, args, interactive ? IndexMode::Normal : IndexMode::Background, false);
         } else {
           LOG_V(1) << "[" << i << "/" << folder.entries.size() << "]: " << reason << "; skip " << entry.filename;
         }

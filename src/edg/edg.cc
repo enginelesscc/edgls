@@ -1512,7 +1512,11 @@ FILE *openHook(E::a_const_char *name) {
   FILE *file = temporaryFile();
   if (!file)
     return nullptr;
-  if (fwrite(content.data(), 1, content.size(), file) != content.size() ||
+  // LSP document buffers are UTF-8 even when the on-disk compiler input
+  // uses a legacy code page. EDG consumes the BOM before it records columns.
+  constexpr std::string_view bom = "\xef\xbb\xbf";
+  if ((std::string_view(content).substr(0, bom.size()) != bom && fwrite(bom.data(), 1, bom.size(), file) != bom.size()) ||
+      fwrite(content.data(), 1, content.size(), file) != content.size() ||
       fseek(file, 0, SEEK_SET) != 0) {
     fclose(file);
     return nullptr;
@@ -1528,6 +1532,10 @@ FILE *openHook(E::a_const_char *name) {
 
 extern "C" int edgls_clang_delayed_templates() {
   return ctx && ctx->req->clang_delayed_templates;
+}
+
+extern "C" int edgls_windows_target() {
+  return ctx && ctx->req->windows_target;
 }
 
 void setBaseDirectory(const std::string &dir) { g_base_dir = dir; }

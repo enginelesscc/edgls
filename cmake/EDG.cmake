@@ -53,6 +53,33 @@ if(WIN32)
   # which MSVC does not define. This Windows server supports x86/x64 targets,
   # so enable the corresponding GNU extended-asm register names explicitly.
   string(APPEND edg_defines "\n#undef GNU_EXTENSIONS_ALLOWED\n#define GNU_EXTENSIONS_ALLOWED 1\n#undef GNU_X86_ASM_EXTENSIONS_ALLOWED\n#define GNU_X86_ASM_EXTENSIONS_ALLOWED 1\n#undef DEFAULT_USE_PREDEFINED_MACRO_FILE\n#define DEFAULT_USE_PREDEFINED_MACRO_FILE 1\n#define TARGET_CONFIGURATION_1 win32\n${edg_win32_defines}")
+  # Clang's intrinsic headers use GNU vector types even for Windows targets.
+  string(APPEND edg_defines "\n#undef GNU_VECTOR_TYPES_ALLOWED\n#define GNU_VECTOR_TYPES_ALLOWED 1\n")
+  string(APPEND edg_defines "\n#undef THREAD_LOCAL_STORAGE_SPECIFIER_ALLOWED\n#define THREAD_LOCAL_STORAGE_SPECIFIER_ALLOWED 1\n")
+  # EDG ships the x86-64 System V ABI in its Windows configuration header.
+  file(STRINGS "${EDG_SOURCE_DIR}/src/defines_win32.h" edg_linux_x64_lines
+       REGEX "^#define TARG_[A-Z0-9_]+_linux_x86_64 ")
+  if(NOT edg_linux_x64_lines)
+    message(FATAL_ERROR "EDG's linux_x86_64 target definitions are missing")
+  endif()
+  list(JOIN edg_linux_x64_lines "\n" edg_linux_x64_defines)
+  string(REPLACE "_linux_x86_64 " "_linux_x86_64_short_wchar " edg_linux_short_defines "${edg_linux_x64_defines}")
+  string(APPEND edg_defines "\n#define TARGET_CONFIGURATION_4 linux_x86_64\n${edg_linux_x64_defines}"
+                            "\n#define TARGET_CONFIGURATION_5 linux_x86_64_short_wchar\n${edg_linux_short_defines}"
+                            "\n#undef TARG_WCHAR_T_INT_KIND_linux_x86_64_short_wchar"
+                            "\n#define TARG_WCHAR_T_INT_KIND_linux_x86_64_short_wchar ((an_integer_kind)ik_unsigned_short)\n")
+  # Windows ARM uses the Windows integer and pointer layout at each width.
+  # Select the instruction set separately so builtins follow the target.
+  execute_process(COMMAND "${Python3_EXECUTABLE}" "${EDG_CMAKEDEF}" "${EDG_MACRO_ROOT}"
+                          "${EDG_MACRO_ROOT}/support/target/win64/base.cmakedef" print-defines
+                  OUTPUT_VARIABLE edg_win64_defines COMMAND_ERROR_IS_FATAL ANY)
+  string(REPLACE "_win32" "_winarm32" edg_winarm32_defines "${edg_win32_defines}")
+  string(REPLACE "_win64" "_winarm64" edg_winarm64_defines "${edg_win64_defines}")
+  string(APPEND edg_defines "\n#define TARGET_CONFIGURATION_2 winarm32\n${edg_winarm32_defines}"
+                            "\n#define TARGET_CONFIGURATION_3 winarm64\n${edg_winarm64_defines}"
+                            "\n#undef TARG_SUPPORTS_ARM32_winarm32\n#define TARG_SUPPORTS_ARM32_winarm32 1"
+                            "\n#undef TARG_SUPPORTS_ARM64_winarm64\n#define TARG_SUPPORTS_ARM64_winarm64 1"
+                            "\n#undef TARG_SUPPORTS_X86_64_winarm64\n#define TARG_SUPPORTS_X86_64_winarm64 0\n")
   # The Windows target's default ties this to the C++-generating back end.
   # edgls performs source analysis without IL lowering, so it can use EDG's
   # Microsoft pointer-to-member sizing for both its default x64 and x86 targets.
@@ -148,10 +175,12 @@ endif()
 set(EDG_DEFAULT_BASE "${EDG_BUILD_DIR}/base")
 file(MAKE_DIRECTORY "${EDG_DEFAULT_BASE}/lib")
 if(WIN32)
-  file(MAKE_DIRECTORY "${EDG_DEFAULT_BASE}/lib_win32")
-  if(NOT EXISTS "${EDG_DEFAULT_BASE}/lib_win32/predefined_macros.txt")
-    file(WRITE "${EDG_DEFAULT_BASE}/lib_win32/predefined_macros.txt" "")
-  endif()
+  foreach(target IN ITEMS win32 winarm32 winarm64 linux_x86_64 linux_x86_64_short_wchar)
+    file(MAKE_DIRECTORY "${EDG_DEFAULT_BASE}/lib_${target}")
+    if(NOT EXISTS "${EDG_DEFAULT_BASE}/lib_${target}/predefined_macros.txt")
+      file(WRITE "${EDG_DEFAULT_BASE}/lib_${target}/predefined_macros.txt" "")
+    endif()
+  endforeach()
 endif()
 if(NOT EXISTS "${EDG_DEFAULT_BASE}/lib/predefined_macros.txt")
   # GNU and clang emulation entries use distinct mode tags, so the outputs of

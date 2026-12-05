@@ -450,7 +450,7 @@ void do_initialize(MessageHandler *m, InitializeParam &param, ReplyOnce &reply) 
     spawnThread(indexer, new IndexerThread{m, IndexWorker::Cache});
 
   LOG_S(INFO) << "dispatch initial index requests";
-  m->project->index(m->wfiles, reply.id);
+  m->project->index(m->wfiles);
 
 }
 

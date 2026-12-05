@@ -27,7 +27,7 @@ void MessageHandler::ccls_reload(JsonReader &reader) {
   if (param.whitelist.empty() && param.blacklist.empty()) {
     vfs->clear();
     db->clear();
-    project->index(wfiles, RequestId());
+    project->index(wfiles);
     manager->clear();
     return;
   }

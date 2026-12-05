@@ -758,7 +758,7 @@ template <typename T> void uniquify(std::vector<T> &a) {
 }
 } // namespace
 
-const int IndexFile::kMajorVersion = 22;
+const int IndexFile::kMajorVersion = 24;
 const int IndexFile::kMinorVersion = 1;
 
 IndexFile::IndexFile(const std::string &path, const std::string &contents, bool no_linkage)
@@ -807,6 +807,7 @@ IndexResult index(WorkingFiles *wfiles, VFS *vfs, const std::string &opt_wdir, c
   edg::Request req;
   req.args = std::move(inv.args);
   req.clang_delayed_templates = inv.clang_delayed_templates;
+  req.windows_target = inv.windows_target;
   if (!collectWarnings)
     req.args.insert(req.args.begin(), "--no_warnings");
   req.index = true;

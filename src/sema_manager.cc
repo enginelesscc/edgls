@@ -167,6 +167,7 @@ void *diagnosticMain(void *manager_) {
         continue;
       req.args = std::move(inv.args);
       req.clang_delayed_templates = inv.clang_delayed_templates;
+      req.windows_target = inv.windows_target;
       req.index = false;
       LOG_V(1) << "diagnostic parse start " << task.path;
       llvm::CrashRecoveryContext crc;

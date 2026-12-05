@@ -14,6 +14,7 @@ struct EdgInvocation {
   std::vector<std::string> args;
   LanguageId lang = LanguageId::Unknown;
   bool clang_delayed_templates = false;
+  bool windows_target = false;
 };
 
 // Translate a GCC/Clang command line (args[0] is the compiler) compiling

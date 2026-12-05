@@ -78,6 +78,12 @@ if "clang" in Path(driver).name.lower():
     if "--asio" not in sys.argv and "--requires-ctad" not in sys.argv:
         clean += ('#include <cpuid.h>\n'
                   'int cpuid_test() { unsigned a, b, c, d; return __get_cpuid(0, &a, &b, &c, &d); }\n')
+if "--constexpr-division" in sys.argv:
+    clean += ('constexpr double divide(double x, double y) { return x / y; }\n'
+              'constexpr double divide_assign(double x, double y) { x /= y; return x; }\n'
+              'static_assert(divide(4, 2) == 2 && divide_assign(4, 2) == 2);\n'
+              'static_assert((false ? divide(1, 0) : 1) == 1);\n'
+              'double runtime_infinity() { return 1.0 / 0.0; }\n')
 if "--fold" in sys.argv:
     clean += ('template<class T> struct Traits { template<class U> static constexpr int value = sizeof(U);\n'
               '  template<class U, class V> static constexpr int sum = sizeof(U) + sizeof(V); };\n'
@@ -236,8 +242,22 @@ if "--asio" in sys.argv:
             if "--asio-socket-only" not in sys.argv:
                 clean += '  boost::asio::post(s.get_executor(), []{});\n'
         clean += '  return 0; }\n'
+# The compiler resolves a relative /FI through /I as well as the working directory.
+forced_headers = root / "forced"
+forced_headers.mkdir()
+(forced_headers / "config.h").write_text("#define FORCED_VALUE 11\n", encoding="utf-8")
+clean += 'static_assert(FORCED_VALUE == 11);\n'
+if Path(driver).name.lower() in ("cl", "cl.exe"):
+    clean += '#if defined(__EDG__) || defined(__EDG_VERSION__)\n#error wrong compiler identity\n#endif\n'
+else:
+    clean += ('typedef __stdcall int (*PrefixCallback)(int);\n'
+              'using InnerCallback = int (__stdcall *)(int);\n'
+              'static_assert(__is_same(PrefixCallback, InnerCallback));\n'
+              'class Value { int x; friend class Access; };\n'
+              'class Access { friend int read(Value v) { return v.x; } };\n')
 source.write_text(clean, encoding="utf-8")
 args = [driver, "--target=" + ("x86_64" if is_x64 else "i686") + "-pc-windows-msvc", "/std:c++17", "/GR-", "/DTEST_VALUE=7", "/I" + str(root), "/c", str(source)]
+args += ["/I" + str(forced_headers), "/FIconfig.h"]
 if "--permissive" in sys.argv:
     args += ["/std:c++20", "-permissive-", "/permissive"]
 if "--dependent-constinit" in sys.argv:
@@ -268,7 +288,13 @@ if "--clang-delayed" in sys.argv:
     args += ["/std:c++20", "/clang:-fdelayed-template-parsing"]
 if "--clang-no-delayed" in sys.argv:
     args += ["/clang:-fno-delayed-template-parsing"]
-(root / "compile_commands.json").write_text(json.dumps([{"directory": str(root), "file": str(source), "arguments": args}]), encoding="utf-8")
+commands = [{"directory": str(root), "file": str(source), "arguments": args}]
+failed_unit = root / "failed_background.cpp"
+if "--failed-unit" in sys.argv:
+    failed_unit.write_text('#include "missing_fixture_header.h"\n', encoding="utf-8")
+    commands.insert(0, {"directory": str(root), "file": str(failed_unit),
+                        "arguments": [str(failed_unit) if arg == str(source) else arg for arg in args]})
+(root / "compile_commands.json").write_text(json.dumps(commands), encoding="utf-8")
 if "--generate-only" in sys.argv:
     print("Generated local smoke source and compilation database")
     sys.exit(0)
@@ -281,6 +307,7 @@ cwd_arg = next((arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--se
 proc = subprocess.Popen(server_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         cwd=Path(cwd_arg) if cwd_arg else root)
 messages = queue.Queue()
+initialize_replies = []
 
 def read_messages():
     while True:
@@ -293,7 +320,10 @@ def read_messages():
                 break
             key, value = line.decode("ascii").split(":", 1)
             headers[key.lower()] = value.strip()
-        messages.put(json.loads(proc.stdout.read(int(headers["content-length"]))))
+        message = json.loads(proc.stdout.read(int(headers["content-length"])))
+        if message.get("id") == 1 and "method" not in message:
+            initialize_replies.append(message)
+        messages.put(message)
 
 log = []
 threading.Thread(target=read_messages, daemon=True).start()
@@ -569,6 +599,16 @@ try:
                                 for d in m.get("params", {}).get("diagnostics", []))
                             for line in (invalid_line, invalid_line + 1)))
         print("invalid code-segment diagnostics:", len(negative["params"]["diagnostics"]))
+    if "--constexpr-division" in sys.argv:
+        invalid = clean + ('constexpr double bad_literal = 1.0 / 0.0;\n'
+                           'constexpr double bad_call = divide(1, -0.0);\n'
+                           'constexpr double bad_assign = divide_assign(1, 0);\n')
+        expected_lines = set(range(len(clean.splitlines()), len(invalid.splitlines())))
+        send("textDocument/didChange", {"textDocument": {"uri": source.as_uri(), "version": 20},
+                                        "contentChanges": [{"text": invalid}]})
+        wait(lambda m: m.get("method") == "textDocument/publishDiagnostics" and
+             expected_lines.issubset({d["range"]["start"]["line"] for d in m["params"]["diagnostics"]
+                                      if d.get("severity") == 1}))
     if "--unindexed" in sys.argv:
         missing = root / 'unindexed-fixture.cpp'
         missing.write_text('int unavailable_symbol;\n', encoding='utf-8')
@@ -602,6 +642,10 @@ try:
             if extra.get('id') == request_id:
                 raise RuntimeError('Duplicate response for an unindexed request')
         print('Unindexed requests returned valid empty results:', len(requests))
+    send("$ccls/fileInfo", {"textDocument": {"uri": (root / "unindexed.cpp").as_uri()}}, 710)
+    missing_file = wait(lambda m: m.get("id") == 710)
+    if "result" not in missing_file or missing_file["result"] is not None:
+        raise RuntimeError("an unindexed file must return a null fileInfo result")
     send("shutdown", None, 2)
     wait(lambda m: m.get("id") == 2)
     send("exit")
@@ -640,8 +684,15 @@ try:
     else:
         initial_ok = not initial
     missing_count = sum("missing_symbol" in d.get("message", "") for d in diagnostics)
+    failures = [line for line in log if b"failed to index " in line]
+    if "--failed-unit" in sys.argv:
+        if not any(failed_unit.name.encode() in line for line in failures):
+            raise RuntimeError("the invalid background file was never indexed")
+        failures = [line for line in failures if failed_unit.name.encode() not in line]
+    if len(initialize_replies) != 1 or "result" not in initialize_replies[0]:
+        raise RuntimeError("expected exactly one successful initialize reply")
     if (not initial_ok or len(diagnostics) != len(initial) + 1 or missing_count != 1 or
-            not definition_matches or b"failed to index" in b"".join(log)):
+            not definition_matches or failures):
         raise RuntimeError("diagnostics did not match expectations")
     print("LSP smoke test passed")
 finally:

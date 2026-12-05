@@ -55,8 +55,10 @@ void MessageHandler::ccls_fileInfo(JsonReader &reader, ReplyOnce &reply) {
   FileInfoParam param;
   reflect(reader, param);
   QueryFile *file = findFile(param.textDocument.uri.getPath());
-  if (!file)
+  if (!file) {
+    reply(JsonNull{});
     return;
+  }
 
   QueryFile::Def result;
   // Expose some fields of |QueryFile::Def|.

@@ -27,7 +27,7 @@ void MessageHandler::workspace_didChangeConfiguration(EmptyParam &) {
     wfiles->withLock([&] { wfiles->invalidateProjectPreviews(); });
   for (auto &[folder, _] : g_config->workspaceFolders)
     project->load(folder);
-  project->index(wfiles, RequestId());
+  project->index(wfiles);
 
   manager->clear();
 };
@@ -100,7 +100,7 @@ void MessageHandler::workspace_didChangeWorkspaceFolders(DidChangeWorkspaceFolde
     project->load(folder);
   }
 
-  project->index(wfiles, RequestId());
+  project->index(wfiles);
 
   manager->clear();
 }

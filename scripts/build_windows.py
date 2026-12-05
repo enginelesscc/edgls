@@ -17,7 +17,9 @@ def run(*args, env=None):
 
 
 def configure(source, build, *options, env=None):
+    compiler = shutil.which("cl.exe")
     run("cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_CXX_COMPILER={compiler}",
         "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
         *options, env=env)
 

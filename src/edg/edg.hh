@@ -129,6 +129,7 @@ struct Request {
   bool all_linkages = true;
   // Effective clang-cl delayed-template-parsing mode for this invocation.
   bool clang_delayed_templates = false;
+  bool windows_target = false;
   enum class FileScope : uint8_t { Unknown, Skip, Global, All };
   // Called once per file to select which occurrences to collect.
   std::function<FileScope(int file)> file_scope;
