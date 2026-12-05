@@ -505,7 +505,8 @@ void Project::load(const std::string &root) {
   }
 }
 
-Project::Entry Project::findEntry(const std::string &path, bool can_redirect, bool must_exist) {
+Project::Entry Project::findEntry(const std::string &path, bool can_redirect, bool must_exist, std::string *commandSource) {
+  if (commandSource) *commandSource = path;
   std::string best_dot_ccls_root;
   Project::Folder *best_dot_ccls_folder = nullptr;
   std::string best_dot_ccls_dir;
@@ -589,6 +590,7 @@ Project::Entry Project::findEntry(const std::string &path, bool can_redirect, bo
       // The entry may have different filename but it doesn't matter when
       // building CompilerInvocation. The main filename is specified
       // separately.
+      if (commandSource) *commandSource = best->filename;
       ret.root = best->root;
       ret.directory = best->directory;
       ret.args = best->args;

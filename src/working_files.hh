@@ -91,6 +91,7 @@ struct WorkingFiles {
   std::string activeDocument;
   uint64_t nextRevision = 0;
   uint64_t projectRevision = 1;
+  uint64_t completionInputsRevision = 1;
   std::mutex mutex;
   std::unordered_map<std::string, std::unique_ptr<WorkingFile>> files;
 };

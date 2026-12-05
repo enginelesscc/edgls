@@ -136,6 +136,13 @@ struct CompletionItem {
   int quote_kind_ = 0;
 };
 
+// Complete the receiver using the focused compiler, including unsaved inputs.
+bool hasMemberCompiler();
+std::vector<CompletionItem> completeMembers(const std::string &path, const std::string &commandSource, bool inferred,
+    const std::vector<const char *> &command, const std::string &directory, std::string source,
+    std::optional<Position> position, uint64_t generation, const std::vector<std::pair<std::string, std::string>> &overlays,
+    bool detailed, bool snippets);
+
 // formatting
 struct FormattingOptions {
   int tabSize;
@@ -277,6 +284,9 @@ private:
   void shutdown(EmptyParam &, ReplyOnce &);
   void textDocument_codeAction(CodeActionParam &, ReplyOnce &);
   void textDocument_codeLens(TextDocumentParam &, ReplyOnce &);
+  using MemberCompletionReply = std::function<void(std::optional<std::vector<CompletionItem>>)>;
+  void scheduleMemberCompletion(const std::string &path, uint64_t revision,
+                                std::optional<Position> position = {}, MemberCompletionReply done = {});
   void textDocument_completion(CompletionParam &, ReplyOnce &);
   void textDocument_declaration(TextDocumentPositionParam &, ReplyOnce &);
   void textDocument_definition(TextDocumentPositionParam &, ReplyOnce &);

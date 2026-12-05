@@ -57,7 +57,7 @@ struct Project {
 
   // Lookup the CompilationEntry for |filename|. If no entry was found this
   // will infer one based on existing project structure.
-  Entry findEntry(const std::string &path, bool can_redirect, bool must_exist);
+  Entry findEntry(const std::string &path, bool can_redirect, bool must_exist, std::string *commandSource = nullptr);
 
   // If the client has overridden the flags, or specified them for a file
   // that is not in the compilation_database.json make sure those changes

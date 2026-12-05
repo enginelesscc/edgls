@@ -43,8 +43,10 @@ void MessageHandler::workspace_didChangeWatchedFiles(DidChangeWatchedFilesParam 
       if (cur[0] == '.')
         return;
 
-    if (g_config->index.staged)
-      wfiles->withLock([&] { wfiles->invalidateProjectPreviews(); });
+    wfiles->withLock([&] {
+      if (g_config->index.staged) wfiles->invalidateProjectPreviews();
+      else ++wfiles->completionInputsRevision;
+    });
     switch (event.type) {
     case FileChangeType::Created:
     case FileChangeType::Changed: {

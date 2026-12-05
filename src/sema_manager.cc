@@ -292,6 +292,13 @@ std::vector<Diag> parseSarif(const std::string &sarif) {
 SemaManager::SemaManager(Project *project, WorkingFiles *wfiles, OnDiagnostic on_diagnostic, OnDropped on_dropped)
     : project_(project), wfiles(wfiles), on_diagnostic_(std::move(on_diagnostic)), on_dropped_(std::move(on_dropped)) {
   spawnThread(ccls::diagnosticMain, this);
+  spawnThread([](void *data) -> void * {
+    auto &queue = static_cast<SemaManager *>(data)->memberCompletions;
+    while (auto task = queue.dequeue())
+      task();
+    pipeline::threadLeave();
+    return nullptr;
+  }, this);
 }
 
 void SemaManager::storeDiagnostics(const std::string &path, uint64_t generation, std::string sarif) {
@@ -346,5 +353,8 @@ void SemaManager::clear() {
   collectedDiagnostics.clear();
 }
 
-void SemaManager::quit() { diag_tasks.pushBack({}); }
+void SemaManager::quit() {
+  memberCompletions.pushBack({});
+  diag_tasks.pushBack({});
+}
 } // namespace ccls

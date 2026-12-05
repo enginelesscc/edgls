@@ -4,6 +4,7 @@
 #include "syntax_preview.hh"
 #include "hover_preprocessor.hh"
 #include "log.hh"
+#include "message_handler.hh"
 #include "project.hh"
 #include "working_files.hh"
 #include "utils.hh"
@@ -42,12 +43,17 @@ namespace {
   F(getCString) F(disposeString) F(parseTranslationUnit2FullArgv) F(getNumDiagnostics) \
   F(getDiagnostic) F(getDiagnosticSeverity) F(disposeDiagnostic) F(getCursorDefinition) \
   F(getCursorType) F(getTypeDeclaration) F(getCanonicalType) F(getPointeeType) \
-  F(getTypeSpelling) F(getFileContents) F(getFileName) F(isInvalidDeclaration) F(createTranslationUnit2)
+  F(getTypeSpelling) F(getFileContents) F(getFileName) F(isInvalidDeclaration) F(createTranslationUnit2) \
+  F(getTranslationUnitSpelling) F(codeCompleteAt) F(disposeCodeCompleteResults) F(codeCompleteGetContexts) F(getNumCompletionChunks) \
+  F(getCompletionChunkKind) F(getCompletionChunkText) F(getCompletionPriority) F(getCompletionAvailability)
 // clang-format on
 struct ClangAPI {
 #define FIELD(n) decltype(&clang_##n) n = nullptr;
   PREVIEW_API(FIELD)
 #undef FIELD
+#if CINDEX_VERSION_MINOR >= 64
+  decltype(&clang_createIndexWithOptions) createIndexWithOptions = nullptr;
+#endif
   bool available = false;
   ClangAPI() {
     auto lib = llvm::sys::DynamicLibrary::getPermanentLibrary(EDGLS_SYNTAX_LIBRARY);
@@ -59,6 +65,10 @@ struct ClangAPI {
     return;
     PREVIEW_API(LOAD)
 #undef LOAD
+#if CINDEX_VERSION_MINOR >= 64
+    createIndexWithOptions = reinterpret_cast<decltype(createIndexWithOptions)>(
+        lib.getAddressOfSymbol("clang_createIndexWithOptions"));
+#endif
     available = true;
   }
 };
@@ -358,6 +368,229 @@ PreviewDeclaration projectDeclaration(const ClangAPI &api, CXTranslationUnit tu,
 }
 } // namespace
 #endif
+
+bool hasMemberCompiler() {
+#ifdef EDGLS_SYNTAX_LIBRARY
+  return compiler().available;
+#else
+  return false;
+#endif
+}
+
+std::vector<CompletionItem> completeMembers(const std::string &path, const std::string &commandSource, bool inferred,
+    const std::vector<const char *> &command, const std::string &directory, std::string source,
+    std::optional<Position> position, uint64_t generation, const std::vector<std::pair<std::string, std::string>> &overlays,
+    bool detailed, bool snippets) {
+#ifdef EDGLS_SYNTAX_LIBRARY
+  const auto &api = compiler();
+  if (!api.available || command.empty() || source.size() > UINT_MAX)
+    return {};
+  // Complete at the start of the identifier. The compiler supplies the full
+  // overload set; the client may change the typed prefix or erase it.
+  size_t offset = position ? getOffsetForPosition(*position, source) : 0;
+  if (position) {
+    size_t end = offset;
+    while (end < source.size() && isAsciiIdentifierContinue(source[end]))
+      ++end;
+    source.erase(offset, end - offset);
+  }
+  struct Session {
+    CXIndex index = nullptr;
+    CXTranslationUnit tu = nullptr;
+    std::string path, main, source;
+    std::vector<std::string> flags;
+    std::vector<std::pair<std::string, std::string>> overlays;
+    uint64_t generation = 0;
+    size_t offset = SIZE_MAX;
+    bool detailed = false, snippets = false;
+    std::vector<CompletionItem> items;
+    ~Session() {
+      if (tu) compiler().disposeTranslationUnit(tu);
+      if (index) compiler().disposeIndex(index);
+    }
+  };
+  static thread_local Session session;
+  // For a known include, keep the translation unit that supplies its macros.
+  // An inferred command can borrow unrelated flags but must parse the open file.
+  bool header = lookupExtension(path).second;
+  const std::string &main = header && !inferred ? commandSource : path;
+  std::vector<std::string> flags{command[0]};
+  auto driver = llvm::sys::path::filename(command[0]).lower();
+  bool msvc = driver == "cl.exe" || driver == "cl";
+  if (msvc)
+    flags.emplace_back("--driver-mode=cl");
+  if (!directory.empty())
+    flags.emplace_back("-working-directory=" + directory);
+  auto normalized = [](std::string value) {
+    std::replace(value.begin(), value.end(), '\\', '/');
+    return lowerPathIfInsensitive(value);
+  };
+  const auto input = normalized(commandSource);
+  for (size_t i = 1; i < command.size(); ++i) {
+    llvm::StringRef arg(command[i]);
+    if ((arg == "-o" || arg == "-MF" || arg == "-MT" || arg == "-MQ") && i + 1 < command.size()) {
+      ++i;
+      continue;
+    }
+    if (arg == "--" || arg == "-c" || arg == "/c" || arg.starts_with("/Fo") || arg.starts_with("/Fd") ||
+        normalized(arg.str()) == input)
+      continue;
+    if (!llvm::sys::path::is_absolute(arg) && !arg.starts_with("-") && !arg.starts_with("/") &&
+        normalized(directory + "/" + arg.str()) == input)
+      continue;
+    flags.emplace_back(arg);
+  }
+  if (header && inferred && lookupExtension(commandSource).first == LanguageId::Cpp) {
+    if (driver == "clang-cl" || driver == "clang-cl.exe" || msvc)
+      flags.emplace_back("/TP");
+    else {
+      flags.emplace_back("-x");
+      flags.emplace_back("c++-header");
+    }
+  }
+  std::vector<CXUnsavedFile> buffers{{path.c_str(), source.data(), static_cast<unsigned long>(source.size())}};
+  for (const auto &[name, value] : overlays)
+    buffers.push_back({name.c_str(), value.data(), static_cast<unsigned long>(value.size())});
+  if (!session.tu || session.path != path || session.main != main || session.generation != generation ||
+      session.flags != flags || session.overlays != overlays) {
+    if (session.tu) api.disposeTranslationUnit(session.tu);
+    session.tu = nullptr;
+    session.offset = SIZE_MAX;
+#if CINDEX_VERSION_MINOR >= 64
+    if (!session.index && api.createIndexWithOptions) {
+      CXIndexOptions options{};
+      options.Size = sizeof(options);
+      options.StorePreamblesInMemory = 1;
+      session.index = api.createIndexWithOptions(&options);
+    }
+#endif
+    if (!session.index) session.index = api.createIndex(0, 0);
+    if (!session.index) return {};
+    auto parse = [&](bool usePch) {
+      std::vector<const char *> args;
+      std::vector<std::string> forcedHeaders;
+      for (size_t i = 0; i < flags.size(); ++i) {
+        llvm::StringRef arg(flags[i]);
+        // Keep the forced textual header when the PCH was produced by MSVC,
+        // is out of date, or would conceal an unsaved include.
+        if (!usePch && (arg.starts_with("/Yu") || arg.starts_with("/Fp") ||
+                        arg.starts_with("-Yu") || arg.starts_with("-Fp")))
+          continue;
+        if (!usePch && arg == "-include-pch" && i + 1 < flags.size()) {
+          if (!args.empty() && llvm::StringRef(args.back()) == "-Xclang")
+            args.pop_back();
+          if (flags[i + 1] == "-Xclang" && i + 2 < flags.size()) ++i;
+          const auto &pch = flags[++i];
+          llvm::SmallString<256> file(pch);
+          if (!llvm::sys::path::is_absolute(file)) {
+            file = directory;
+            llvm::sys::path::append(file, pch);
+          }
+          CXTranslationUnit saved = nullptr;
+          if (api.createTranslationUnit2(session.index, file.c_str(), &saved) != CXError_Success || !saved)
+            return CXError_ASTReadError;
+          auto headerName = clangString(api, api.getTranslationUnitSpelling(saved));
+          api.disposeTranslationUnit(saved);
+          if (headerName.empty()) return CXError_ASTReadError;
+          forcedHeaders.push_back(std::move(headerName));
+          continue;
+        }
+        args.push_back(arg.data());
+      }
+      for (const auto &headerName : forcedHeaders) {
+        args.push_back("-include");
+        args.push_back(headerName.c_str());
+      }
+      unsigned opts = CXTranslationUnit_PrecompiledPreamble | CXTranslationUnit_CreatePreambleOnFirstParse |
+                      CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_KeepGoing;
+      return api.parseTranslationUnit2FullArgv(session.index, main.c_str(), args.data(), int(args.size()),
+                                               buffers.data(), unsigned(buffers.size()), opts, &session.tu);
+    };
+    bool usePch = !msvc && !header && overlays.empty();
+    auto error = parse(usePch);
+    if (error == CXError_ASTReadError && usePch) {
+      if (session.tu) api.disposeTranslationUnit(session.tu);
+      session.tu = nullptr;
+      error = parse(false);
+    }
+    if (error != CXError_Success) {
+      if (session.tu) api.disposeTranslationUnit(session.tu);
+      session.tu = nullptr;
+      return {};
+    }
+    session.path = path;
+    session.main = main;
+    session.flags = std::move(flags);
+    session.overlays = overlays;
+    session.generation = generation;
+  }
+  if (!position) return {};
+  if (session.offset == offset && session.source == source && session.detailed == detailed && session.snippets == snippets)
+    return session.items;
+  // libclang takes a one-based byte column. LSP columns use UTF-16.
+  size_t lineStart = offset ? source.rfind('\n', offset - 1) : std::string::npos;
+  unsigned col = unsigned(offset - (lineStart == std::string::npos ? 0 : lineStart + 1)) + 1;
+  std::unique_ptr<CXCodeCompleteResults, decltype(api.disposeCodeCompleteResults)> matches(
+      api.codeCompleteAt(session.tu, path.c_str(), unsigned(position->line + 1), col,
+                         buffers.data(), unsigned(buffers.size()), 0), api.disposeCodeCompleteResults);
+  if (!matches)
+    return {};
+  const auto contexts = api.codeCompleteGetContexts(matches.get());
+  if (!(contexts & (CXCompletionContext_DotMemberAccess | CXCompletionContext_ArrowMemberAccess)) ||
+      contexts == CXCompletionContext_Unknown)
+    return std::vector<CompletionItem>{};
+  std::vector<CompletionItem> items;
+  for (unsigned i = 0; i < matches->NumResults; ++i) {
+    auto &match = matches->Results[i];
+    auto cs = match.CompletionString;
+    if (api.getCompletionAvailability(cs) >= CXAvailability_NotAvailable ||
+        match.CursorKind == CXCursor_Destructor || match.CursorKind == CXCursor_Constructor)
+      continue;
+    CompletionItem item{};
+    bool callable = match.CursorKind == CXCursor_CXXMethod || match.CursorKind == CXCursor_FunctionTemplate ||
+                    match.CursorKind == CXCursor_FunctionDecl;
+    item.kind = callable ? CompletionItemKind::Method :
+                match.CursorKind == CXCursor_FieldDecl ? CompletionItemKind::Field :
+                match.CursorKind == CXCursor_EnumConstantDecl ? CompletionItemKind::EnumMember :
+                match.CursorKind == CXCursor_VarDecl ? CompletionItemKind::Variable : CompletionItemKind::Class;
+    std::string signature, resultType;
+    for (unsigned j = 0, n = api.getNumCompletionChunks(cs); j < n; ++j) {
+      auto kind = api.getCompletionChunkKind(cs, j);
+      if (kind == CXCompletionChunk_Informative || kind == CXCompletionChunk_Optional)
+        continue;
+      auto chunk = clangString(api, api.getCompletionChunkText(cs, j));
+      if (kind == CXCompletionChunk_ResultType) {
+        resultType = std::move(chunk);
+      } else {
+        if (kind == CXCompletionChunk_TypedText) item.filterText = chunk;
+        signature += chunk;
+      }
+    }
+    llvm::StringRef name(item.filterText);
+    if (name.empty() || (name.consume_front("operator") && !name.empty() && !isAsciiIdentifierContinue(name.front())) ||
+        llvm::StringRef(signature).ends_with("::"))
+      continue;
+    item.detail = resultType.empty() ? signature : resultType + " " + signature;
+    item.label = detailed ? signature : item.filterText;
+    item.textEdit.newText = item.filterText;
+    if (callable && snippets) {
+      item.textEdit.newText += "($1)$0";
+      item.insertTextFormat = InsertTextFormat::Snippet;
+    }
+    item.priority_ = api.getCompletionPriority(cs);
+    items.push_back(std::move(item));
+  }
+  session.offset = offset;
+  session.source = std::move(source);
+  session.items = std::move(items);
+  session.detailed = detailed;
+  session.snippets = snippets;
+  return session.items;
+#else
+  return {};
+#endif
+}
+
 
 void primeSyntaxPreview() {
 #ifdef EDGLS_SYNTAX_LIBRARY

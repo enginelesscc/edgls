@@ -376,6 +376,7 @@ const PreviewToken *WorkingFile::previewLocal(Position pos) {
 // change a declaration imported by the active document.
 void WorkingFiles::invalidateProjectPreviews(bool header) {
   ++projectRevision;
+  if (header) ++completionInputsRevision;
   for (auto &[path, wf] : files) {
     wf->headerInputsChanged |= header;
     wf->scalarPreview.reset();
@@ -396,6 +397,7 @@ WorkingFile *WorkingFiles::onOpen(const TextDocumentItem &open) {
     if ((previous && previous->buffer_content != content) || !disk || *disk != content)
       invalidateProjectPreviews(lookupExtension(path).second);
   }
+  if (!g_config->index.staged && lookupExtension(path).second) ++completionInputsRevision;
   auto &wf = files[path];
   if (wf) {
     wf->buffer_content = content;
@@ -525,6 +527,7 @@ void WorkingFiles::onChange(const TextDocumentDidChangeParam &change) {
       file->onBufferContentUpdated();
     }
   }
+  if (header) ++completionInputsRevision;
   if (g_config->index.staged) {
     auto trivia = header ? commentEdit(file->lineComments, previous, file->buffer_content) : std::nullopt;
     if (!trivia) file->lineComments.clear();
@@ -567,6 +570,7 @@ void WorkingFiles::onChange(const TextDocumentDidChangeParam &change) {
 void WorkingFiles::onClose(const std::string &path, bool discard) {
   std::lock_guard lock(mutex);
   files.erase(path);
+  if (!g_config->index.staged && lookupExtension(path).second) ++completionInputsRevision;
   if (discard && g_config->index.staged)
     invalidateProjectPreviews(lookupExtension(path).second);
 }

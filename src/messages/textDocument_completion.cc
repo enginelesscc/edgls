@@ -48,22 +48,34 @@ REFLECT_STRUCT(CompletionList, isIncomplete, items);
 // significantly snappier completion experience as vscode is easily overloaded
 // when given 1000+ completion items.
 void filterCandidates(CompletionList &result, const std::string &complete_text, Position begin_pos, Position end_pos,
-                      const std::string &buffer_line) {
+                      const std::string &buffer_line, const Config::Completion &options) {
   assert(begin_pos.line == end_pos.line);
   auto &items = result.items;
+
+  // Keep the full collection until the user has chosen a prefix. A client
+  // needs to request completion again when the first typed character is '_'.
+  if (complete_text.empty() || complete_text.front() != '_') {
+    auto hidden = std::remove_if(items.begin(), items.end(), [](const CompletionItem &item) {
+      const auto &name = item.filterText.empty() ? item.label : item.filterText;
+      return !name.empty() && name.front() == '_';
+    });
+    if (complete_text.empty() && hidden != items.end())
+      result.isIncomplete = true;
+    items.erase(hidden, items.end());
+  }
 
   // People usually does not want to insert snippets or parenthesis when
   // changing function or type names, e.g. "str.|()" or "std::|<int>".
   bool has_open_paren = false;
-  for (int c = end_pos.character; c < buffer_line.size(); ++c) {
+  for (size_t c = getOffsetForPosition({0, end_pos.character}, buffer_line); c < buffer_line.size(); ++c) {
     if (buffer_line[c] == '(' || buffer_line[c] == '<')
       has_open_paren = true;
-    if (!isspace(buffer_line[c]))
+    if (!isspace(static_cast<unsigned char>(buffer_line[c])))
       break;
   }
 
   auto finalize = [&]() {
-    int max_num = g_config->completion.maxNum;
+    int max_num = options.maxNum;
     if (items.size() > max_num) {
       items.resize(max_num);
       result.isIncomplete = true;
@@ -84,14 +96,14 @@ void filterCandidates(CompletionList &result, const std::string &complete_text, 
     }
   };
 
-  if (!g_config->completion.filterAndSort) {
+  if (!options.filterAndSort) {
     finalize();
     return;
   }
 
   if (complete_text.size()) {
     // Fuzzy match and remove awful candidates.
-    bool sensitive = g_config->completion.caseSensitivity;
+    bool sensitive = options.caseSensitivity;
     FuzzyMatcher fuzzy(complete_text, sensitive);
     for (CompletionItem &item : items) {
       const std::string &filter = item.filterText.size() ? item.filterText : item.label;
@@ -285,6 +297,72 @@ std::string_view qualifierBefore(std::string_view line, size_t begin) {
 }
 } // namespace
 
+void MessageHandler::scheduleMemberCompletion(const std::string &path, uint64_t revision,
+    std::optional<Position> position, MemberCompletionReply done) {
+  // A pending focus warmup can be skipped when the user has switched files.
+  uint64_t focus = position ? 0 : ++manager->memberFocus;
+  manager->memberCompletions.pushBack([this, path, revision, position, done = std::move(done), focus,
+      detailed = g_config->completion.detailedLabel, snippets = g_config->client.snippetSupport] {
+    if (focus && focus != manager->memberFocus) return;
+    // Only the completion worker touches this snapshot. Typing another
+    // character in the same source does not require opening its headers again.
+    struct Overlays {
+      std::string path;
+      uint64_t generation = 0;
+      std::vector<std::pair<std::string, uint64_t>> versions;
+      std::vector<std::pair<std::string, std::string>> dirty;
+    };
+    static thread_local Overlays saved;
+    std::string source;
+    uint64_t generation;
+    bool refresh;
+    {
+      std::lock_guard lock(wfiles->mutex);
+      auto *open = wfiles->getFileUnlocked(path);
+      if (!open || (position && open->revision != revision)) {
+        if (done) done(std::nullopt);
+        return;
+      }
+      source = open->buffer_content;
+      generation = wfiles->completionInputsRevision;
+      std::vector<std::pair<std::string, uint64_t>> versions;
+      for (const auto &[name, file] : wfiles->files)
+        if (name != path)
+          versions.emplace_back(name, file->revision);
+      std::sort(versions.begin(), versions.end());
+      refresh = saved.path != path || saved.generation != generation || saved.versions != versions;
+      if (refresh) {
+        saved.path = path;
+        saved.generation = generation;
+        saved.versions = std::move(versions);
+        saved.dirty.clear();
+        for (const auto &[name, rev] : saved.versions)
+          saved.dirty.emplace_back(name, wfiles->getFileUnlocked(name)->buffer_content);
+      }
+    }
+    if (refresh) {
+      auto clean = std::remove_if(saved.dirty.begin(), saved.dirty.end(), [](const auto &overlay) {
+        auto disk = sharedFileContent(overlay.first);
+        return disk && *disk == overlay.second;
+      });
+      saved.dirty.erase(clean, saved.dirty.end());
+    }
+    std::string commandSource;
+    auto entry = project->findEntry(path, true, false, &commandSource);
+    auto items = completeMembers(path, commandSource, entry.is_inferred, entry.args, entry.directory, std::move(source),
+                                 position, generation, saved.dirty, detailed, snippets);
+    if (!done) return;
+    bool stale;
+    {
+      std::lock_guard lock(wfiles->mutex);
+      auto *open = wfiles->getFileUnlocked(path);
+      stale = !open || open->revision != revision || generation != wfiles->completionInputsRevision;
+    }
+    if (stale) done(std::nullopt);
+    else done(std::move(items));
+  }, position.has_value());
+}
+
 void MessageHandler::textDocument_completion(CompletionParam &param, ReplyOnce &reply) {
   static CompleteConsumerCache<std::vector<CompletionItem>> cache;
   std::string path = param.textDocument.uri.getPath();
@@ -306,7 +384,7 @@ void MessageHandler::textDocument_completion(CompletionParam &param, ReplyOnce &
 
   if (param.context.triggerKind == CompletionTriggerKind::TriggerCharacter && param.context.triggerCharacter) {
     bool ok = true;
-    int col = std::min<int>(param.position.character, buffer_line.size()) - 2;
+    int col = getOffsetForPosition({0, param.position.character}, buffer_line) - 2;
     switch ((*param.context.triggerCharacter)[0]) {
     case '"':
     case '/':
@@ -330,20 +408,40 @@ void MessageHandler::textDocument_completion(CompletionParam &param, ReplyOnce &
   Position end_pos = param.position;
   Position begin_pos = wf->getCompletionPosition(param.position, &filter);
 
-  if (cache.isCacheValid(path, buffer_line, begin_pos)) {
+  // Classify the context: "x.", "x->", "X::" or unqualified.
+  int col = getOffsetForPosition({0, begin_pos.character}, buffer_line);
+  while (col > 0 && isspace((unsigned char)buffer_line[col - 1]))
+    col--;
+  StringRef before(buffer_line.data(), std::min<size_t>(col, buffer_line.size()));
+  bool member = before.ends_with(".") || before.ends_with("->"), scope = before.ends_with("::");
+  if (!col && hasMemberCompiler()) {
+    // The operator may end the previous line when completion is invoked
+    // manually or when a member name is typed on a continuation line.
+    auto prefix = StringRef(wf->buffer_content).take_front(getOffsetForPosition(begin_pos, wf->buffer_content)).rtrim();
+    member = prefix.ends_with(".") || prefix.ends_with("->");
+  }
+  if (member && hasMemberCompiler()) {
+    scheduleMemberCompletion(path, wf->revision, begin_pos,
+        [reply, filter, begin_pos, end_pos, buffer_line, options = g_config->completion](auto items) {
+          if (!items) {
+            reply.error(ErrorCode::RequestCancelled, "Completion superseded by an edit");
+            return;
+          }
+          CompletionList list;
+          list.items = std::move(*items);
+          filterCandidates(list, filter, begin_pos, end_pos, buffer_line, options);
+          reply(list);
+        });
+    return;
+  }
+  if ((member || scope) && cache.isCacheValid(path, buffer_line, begin_pos)) {
     cache.withLock([&]() { result.items = cache.result; });
-    filterCandidates(result, filter, begin_pos, end_pos, buffer_line);
+    filterCandidates(result, filter, begin_pos, end_pos, buffer_line, g_config->completion);
     reply(result);
     return;
   }
 
   Collector c{db};
-  // Classify the context: "x.", "x->", "X::" or unqualified.
-  int col = std::min<int>(begin_pos.character, buffer_line.size());
-  while (col > 0 && isspace((unsigned char)buffer_line[col - 1]))
-    col--;
-  StringRef before(buffer_line.data(), std::min<size_t>(col, buffer_line.size()));
-  bool member = before.ends_with(".") || before.ends_with("->"), scope = before.ends_with("::");
   if (file && (member || scope)) {
     int base_end = col - (before.ends_with(".") ? 1 : 2);
     while (base_end > 0 && isspace((unsigned char)buffer_line[base_end - 1]))
@@ -370,7 +468,7 @@ void MessageHandler::textDocument_completion(CompletionParam &param, ReplyOnce &
         c.addMembers(cls, false, 0);
     } else if (base_word.size()) {
       std::vector<SymbolIdx> syms;
-      Position base_pos{param.position.line, base_end - 1};
+      Position base_pos{param.position.line, getPositionForOffset(buffer_line, base_end - 1).character};
       for (SymbolRef sym : findSymbolsAtLocation(wf, file, base_pos))
         syms.push_back(sym);
       if (syms.empty())
@@ -438,13 +536,14 @@ void MessageHandler::textDocument_completion(CompletionParam &param, ReplyOnce &
   }
 
   result.items = c.items;
-  cache.withLock([&]() {
+  if (!member && !scope && filter.empty()) result.isIncomplete = true;
+  if (member || scope) cache.withLock([&]() {
     cache.path = path;
     cache.line = buffer_line;
     cache.position = begin_pos;
     cache.result = c.items;
   });
-  filterCandidates(result, filter, begin_pos, end_pos, buffer_line);
+  filterCandidates(result, filter, begin_pos, end_pos, buffer_line, g_config->completion);
   reply(result);
 }
 } // namespace ccls

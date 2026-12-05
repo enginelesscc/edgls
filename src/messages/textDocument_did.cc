@@ -30,6 +30,8 @@ bool stageDocument(WorkingFile *wf, int debounce, SemaManager *manager) {
 void MessageHandler::edg_activeDocument(TextDocumentIdentifier &param) {
   std::string path = param.uri.getPath();
   if (auto *open = wfiles->getFile(path)) {
+    if (wfiles->activeDocument != path && hasMemberCompiler())
+      scheduleMemberCompletion(path, open->revision);
     wfiles->activeDocument = path;
     if (g_config->index.staged && !lookupExtension(path).second && open->scalarAttempt != wfiles->projectRevision) {
       open->scalarAttempt = wfiles->projectRevision;
@@ -83,6 +85,8 @@ void MessageHandler::textDocument_didOpen(DidOpenTextDocumentParam &param) {
   std::string path = param.textDocument.uri.getPath();
   wfiles->activeDocument = path;
   WorkingFile *wf = wfiles->onOpen(param.textDocument);
+  if (hasMemberCompiler())
+    scheduleMemberCompletion(path, wf->revision);
   QueryFile *file = findFile(path);
   bool changed = false;
   if (file) {

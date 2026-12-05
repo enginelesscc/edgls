@@ -69,6 +69,8 @@ struct SemaManager {
   std::unordered_set<std::string> queued_diag;
   std::unordered_map<std::string, std::pair<uint64_t, std::string>> collectedDiagnostics;
   ThreadedQueue<DiagTask> diag_tasks;
+  std::atomic<uint64_t> memberFocus{0};
+  ThreadedQueue<std::function<void()>> memberCompletions;
 };
 
 // Cached completion information, so we can give fast completion results when
